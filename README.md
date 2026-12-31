@@ -2,6 +2,8 @@
 
 Đưa file PDF bản đọc thử của sách vào, hệ thống đọc nội dung, tìm ý tưởng, vẽ hình, ghép chữ và logo, tự kiểm tra rồi xuất PNG 1240×1754.
 
+Chạy thử: https://zim-cover-c6ccb3.azurewebsites.net (cần mật khẩu). Thuyết minh: [docs/thuyet-minh.pdf](docs/thuyet-minh.pdf).
+
 ## Chạy trên máy khác
 
 Cần Docker.
