@@ -5,6 +5,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BRAND = pathlib.Path(os.getenv("BRAND_DIR", ROOT / "brand"))
+if not (BRAND / "brand.json").exists():  # ổ lưu trữ trống ở lần chạy đầu: chép bộ nhận diện gốc sang
+    import shutil; shutil.copytree(ROOT / "brand", BRAND, dirs_exist_ok=True)
 U = 800  # mọi toạ độ bố cục tính theo bề ngang 800 đơn vị (bằng bìa gốc trên zim.vn)
 LINES = ["title", "sub1", "sub2", "issue"]
 

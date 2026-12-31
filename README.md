@@ -71,3 +71,7 @@ Khung kéo thả dùng [Konva](https://konvajs.org) (MIT, kèm trong `app/static
 ## Nhận diện tiêu đề khi tải file
 
 AI đọc tối đa 6 trang đầu (đã bỏ trang bìa) và điền 4 dòng chữ, kèm một câu nói rõ dựa vào đâu. Kỳ phát hành chỉ được điền khi tháng-năm đó có thật trong các trang AI đã đọc; không có thì để trống cho người dùng nhập. AI lỗi thì quay về cách đếm từ khoá. Prompt: `prompts/title.md`.
+
+## Triển khai trên Azure
+
+Đang chạy trên Azure App Service (Linux, B1) từ image trong Azure Container Registry. Máy chủ lấy image bằng managed identity, không dùng mật khẩu kho. Cấu hình cần có: các biến trong `.env.example`, cùng `DATA_DIR=/home/data`, `BRAND_DIR=/home/brand`, `WEBSITES_PORT=8000`, `WEBSITES_ENABLE_APP_SERVICE_STORAGE=true` để bìa và bộ nhận diện không mất khi khởi động lại. Ở lần chạy đầu, app tự chép `brand/` gốc sang `BRAND_DIR`.
