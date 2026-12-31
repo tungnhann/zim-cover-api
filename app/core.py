@@ -33,6 +33,7 @@ def cutout(im, key):
     alpha = 1 - np.clip((amount - .12) / .70, 0, 1)
     # Chỉ xử lý dải viền sát phông. Bên trong vật giữ nguyên màu gốc, để cỏ cây xanh lá không bị coi là phông.
     near = np.asarray(Image.fromarray(((amount > .82) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))) > 0
+    if key != (0, 255, 0): near |= amount > .2  # phông hồng không bao giờ là màu thật của vật, nên khử cả trong khe hẹp
     alpha = np.where(near, alpha, 1); amount = np.where(near, amount, 0)
     m = np.clip(amount, 0, .97)[..., None]
     col = np.clip((a - bg * m) / (1 - m), 0, 255)
