@@ -79,12 +79,13 @@ def font_for_cap(path, cap):
     return _fonts[k]
 
 _bear = {}
-def bearing(f, ch):
-    """Khoảng trống bên trái nét mực của chữ cái đầu, để mọi dòng thẳng lề trái."""
-    k = (id(f), ch)
+def bearing(f, ch, right=False):
+    """Khoảng trống bên trái (hoặc phải) nét mực của một chữ cái, để căn thẳng lề theo nét mực."""
+    k = (id(f), ch, right)
     if k not in _bear:
         im = Image.new("L", (int(f.size * 2), int(f.size * 2))); ImageDraw.Draw(im).text((f.size * .5, f.size * 1.4), ch, font=f, fill=255, anchor="ls")
-        _bear[k] = (im.getbbox() or (f.size * .5,))[0] - f.size * .5
+        bb = im.getbbox() or (f.size * .5, 0, f.size * .5 + f.getlength(ch), 0)
+        _bear[k] = f.size * .5 + f.getlength(ch) - bb[2] if right else bb[0] - f.size * .5
     return _bear[k]
 
 def draw_tracked(d, x, base, s, f, track, fill):
@@ -128,7 +129,7 @@ def render(doc, art, b=None, W=None):
         if width > room: cap *= room / width; f = font_for_cap(fp, cap)  # chữ dài tự thu nhỏ, không tràn
         base = (t["y"] + o["dy"] * t["scale"]) * s + cap
         end = draw_tracked(d, x - bearing(f, txt[0]), base, txt, f, o["track"], col)
-        tb = f.getbbox(txt, anchor="ls"); boxes[k] = [x, base + tb[1], end, base + tb[3]]
+        tb = f.getbbox(txt, anchor="ls"); boxes[k] = [x, base + tb[1], end - bearing(f, txt[-1], right=True), base + tb[3]]
     return im.convert("RGB"), boxes
 
 # ---------- kiểm tra trước khi phát hành ----------

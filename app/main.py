@@ -48,12 +48,11 @@ async def bad(_, e): return Response(json.dumps({"detail": str(e)}, ensure_ascii
 
 # ---------- sách ----------
 @app.post("/api/books")
-def add_book(url: str = Form(""), title: str = Form(""), file: UploadFile | None = File(None)):
-    if file: t, data = title or file.filename.rsplit(".", 1)[0], file.file.read(60_000_001)
-    else: t, data = bk.from_url(url)
+def add_book(file: UploadFile = File(...)):
+    data = file.file.read(60_000_001)
     if len(data) > 60_000_000: raise ValueError("File quá lớn (tối đa 60 MB)")
-    id = new(); d = DATA / "books" / id; d.mkdir(); b = bk.read_pdf(data, d); texts, series = bk.parse_title(t)
-    b.update(id=id, name=t, texts=texts, series=series, issue=texts["issue"], source=url or "file tải lên"); save(d / "book.json", b); return b
+    id = new(); d = DATA / "books" / id; d.mkdir(); b = bk.read_pdf(data, d); t = bk.guess(b["pages"]); texts, series = bk.parse_title(t)
+    b.update(id=id, name=t, texts=texts, series=series, issue=texts["issue"], source=file.filename); save(d / "book.json", b); return b
 
 def refs_for(book):
     """Bìa tham chiếu, LOẠI bìa của chính cuốn đang làm."""
@@ -80,6 +79,13 @@ def create_job(body: dict):
     b = load(DATA / "books" / chk(body["book_id"]) / "book.json"); br = core.brand()
     texts = {k: str(body.get("texts", {}).get(k, ""))[:60].strip() for k in core.LINES}
     if not texts["title"]: raise ValueError("Cần có dòng tiêu đề chính")
+    # Bộ và kỳ người dùng xác nhận quyết định bìa cũ nào phải loại khỏi thư viện tham chiếu
+    if not re.fullmatch(r"(1[0-2]|[1-9])-20\d\d", texts["issue"]) and (texts["issue"] or b["series"]): raise ValueError("Kỳ cần ghi dạng tháng-năm, ví dụ 11-2026")
+    low = " ".join(texts.values()).lower(); b["series"] = "speaking" if "speaking" in low else "writing-task-1" if "task 1" in low else "writing-task-2" if "task 2" in low else ""
+    b["issue"] = texts["issue"]; b["name"] = " ".join(v for v in texts.values() if v); off = set(body.get("skip", []))
+    for p in b["pages"]: p["used"] = p["n"] not in off if "skip" in body else p["used"]
+    if not any(p["used"] for p in b["pages"]): raise ValueError("Hãy giữ lại ít nhất một trang nội dung")
+    save(DATA / "books" / b["id"] / "book.json", b)
     n = max(1, min(3, int(body.get("n", 2)))); ids = {t["id"] for t in br["themes"]}
     th = [body["theme"]] * n if body.get("theme") in ids else pick_themes(br, b, n)
     refs, own = refs_for(b)
@@ -269,7 +275,7 @@ def brand_file(kind: str = Form(...), file: UploadFile = File(...)):
 
 @app.get("/api/status")
 def status():
-    f = DATA / "qc_eval.json"
+    f = core.ROOT / "reports/qc_eval.json"
     return {"provider": ai.name, "services": ai.status(), "spent": round(pv.Ledger.spent(), 4), "limit": pv.Ledger.limit(), "qc_eval": json.loads(f.read_text()) if f.exists() else None}
 @app.get("/healthz")
 def health(): return {"ok": True}

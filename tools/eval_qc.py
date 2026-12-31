@@ -32,7 +32,7 @@ def case(a):
     # Hộp chữ và đáp án lấy theo dữ liệu gốc (spec), còn ảnh thì mang lỗi: giống lỗi dựng hình thật.
     ref = render({**doc, "texts": spec}, None, b)[1]; ref["_alpha"] = bx["_alpha"]
     q = qc(im, ref, {**doc, "texts": spec}, iss, b); right = q["pass"] == kind.startswith("good")
-    if not right: (DATA / "qc_wrong").mkdir(exist_ok=True); im.resize((620, 877)).save(DATA / "qc_wrong" / f"{kind}_{i}.png")
+    if not right: (ROOT / "reports/qc_wrong").mkdir(parents=True, exist_ok=True); im.resize((620, 877)).save(ROOT / "reports/qc_wrong" / f"{kind}_{i}.png")
     why = "; ".join(f"{c['name']}: {c['detail']}" for c in q["checks"] if not c["ok"]) or "mọi kiểm tra đều báo đạt"
     return kind, i, right, why, shown
 if __name__ == "__main__":
@@ -42,6 +42,6 @@ if __name__ == "__main__":
     by = [{"id": k, "name": v, "n": sum(r[0] == k for r in rs), "right": sum(r[0] == k and r[2] for r in rs)} for k, v in KINDS.items()]
     good = sum(r[0].startswith("good") for r in rs)
     wrong = [f"{KINDS[k]} #{i} ({'chặn nhầm' if k.startswith('good') else 'bỏ lọt'}; chữ trên bìa: {' / '.join(s.values())}): {w}" for k, i, ok, w, s in rs if not ok]
-    out = {"total": len(rs), "good": good, "bad": len(rs) - good, "by": by, "wrong": wrong}; (DATA / "qc_eval.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    out = {"total": len(rs), "good": good, "bad": len(rs) - good, "by": by, "wrong": wrong}; (ROOT / "reports").mkdir(exist_ok=True); (ROOT / "reports/qc_eval.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     for b in by: print(f"{b['right']}/{b['n']}  {b['name']}")
     print(*wrong, sep="\n")

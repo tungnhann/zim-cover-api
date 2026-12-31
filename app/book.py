@@ -1,10 +1,8 @@
-"""Nhận sách: link zim.vn/sach hoặc file PDF. Trang bìa của bản đọc thử bị bỏ NGAY TẠI ĐÂY, trước khi ghi đĩa."""
-import re, html, io, threading
-from urllib.parse import urlparse
-import httpx, pypdfium2 as pdfium
+"""Nhận sách từ file PDF. Trang bìa (nếu có) bị bỏ NGAY TẠI ĐÂY, trước khi ghi đĩa."""
+import re, io, threading
+import numpy as np, pypdfium2 as pdfium
 
 _pdf = threading.Lock()  # pdfium không an toàn đa luồng
-UA = {"User-Agent": "Mozilla/5.0"}
 BOILER = ("GIÁO DỤC CÁ NHÂN HÓA TẠI ZIM", "/zi:/ là phiên âm")
 
 def parse_title(t):
@@ -15,33 +13,34 @@ def parse_title(t):
     if series: return {"title": "IELTS", "sub1": {"speaking": "Speaking", "writing-task-1": "Writing Task 1", "writing-task-2": "Writing Task 2"}[series], "sub2": "Analysis", "issue": issue}, series
     w = head.split(); return {"title": w[0] if w else "", "sub1": " ".join(w[1:4]), "sub2": " ".join(w[4:8]), "issue": issue}, series
 
-def from_url(url):
-    u = urlparse(url.strip())
-    if u.scheme != "https" or u.hostname not in ("zim.vn", "www.zim.vn") or not u.path.startswith("/sach/"): raise ValueError("Link phải có dạng https://zim.vn/sach/ten-sach")
-    with httpx.Client(headers=UA, follow_redirects=False, timeout=60) as c:
-        r = c.get(f"https://zim.vn{u.path}")
-        if r.status_code != 200: raise ValueError(f"Không mở được trang sách (mã {r.status_code})")
-        t = html.unescape((re.search(r"<title>([^<]*)", r.text) or ["", ""])[1]).strip()
-        mid = re.search(r'"name":"Đọc thử".{0,160}?"value":"([0-9a-f]{24})"', r.text)
-        path = mid and re.search(re.escape(mid[1]) + r"/[\w.\-]+\.pdf", r.text)
-        if not path: raise ValueError("Sách này không có bản đọc thử dạng PDF")
-        p = c.get("https://media.zim.vn/" + path[0]); p.raise_for_status()
-    return t, p.content
+def guess(pages):
+    """Đoán bộ sách và kỳ từ các trang ruột khi chỉ có PDF. Người dùng xác nhận lại trên giao diện."""
+    t = "\n".join(p["text"] for p in pages if p["used"]); n = {k: len(re.findall(r, t, re.I)) for k, r in {"Speaking": r"\bSpeaking\b", "Writing Task 1": r"\bTask\s*1\b", "Writing Task 2": r"\bTask\s*2\b"}.items()}
+    s = max(n, key=n.get); d = re.findall(r"\b(1[0-2]|0?[1-9])\s*/\s*(20\d\d)\b", t)
+    m = max(set(d), key=d.count) if d else None
+    return f"IELTS {s} Analysis" + (f" - tháng {int(m[0])}/{m[1]}" if m else "") if n[s] else ""
 
-def read_pdf(data, thumbs_dir=None):
-    """Trả về các trang nội dung. Trang 1 (bìa) không được đọc chữ, không được lưu ảnh."""
+def is_cover(im, text):
+    """Trang bìa: ít chữ và phần lớn mặt giấy phủ màu. Trang ruột dù ít chữ vẫn có nền trắng."""
+    a = np.asarray(im.resize((60, 85))).astype(int); coloured = ((a.min(2) < 235)).mean()
+    return len(re.sub(r"\s", "", text)) < 250 and coloured > .5
+
+def read_pdf(data, thumbs_dir):
+    """Trả về các trang nội dung. Trang bìa không được giữ chữ, không được lưu ảnh. PDF không có bìa thì giữ nguyên mọi trang."""
     if not data.startswith(b"%PDF"): raise ValueError("File không phải PDF")
-    pages = []
+    pages, removed = [], []
     with _pdf:
-        d = pdfium.PdfDocument(io.BytesIO(data)); n = len(d)
-        if n < 2: raise ValueError("PDF cần ít nhất 2 trang (trang 1 là bìa và luôn bị bỏ)")
-        for i in range(1, n):
-            pg = d[i]; tx = pg.get_textpage().get_text_bounded().replace("\r", ""); tx = re.sub(r"[.…]{4,}", " ", tx)
-            skip = any(b in tx for b in BOILER) or len(tx.strip()) < 40
-            pages.append({"n": i + 1, "text": tx.strip(), "used": not skip})
-            if thumbs_dir and i < 24: pg.render(scale=.45).to_pil().convert("RGB").save(thumbs_dir / f"p{i+1}.jpg", quality=75)
+        try: d = pdfium.PdfDocument(io.BytesIO(data))
+        except pdfium.PdfiumError: raise ValueError("Không mở được PDF (file hỏng hoặc có mật khẩu)")
+        n = len(d)
+        for i in range(n):
+            pg = d[i]; tx = pg.get_textpage().get_text_bounded().replace("\r", ""); im = pg.render(scale=.45).to_pil().convert("RGB")
+            if is_cover(im, tx): removed.append(i + 1); continue
+            tx = re.sub(r"[.…]{4,}", " ", tx).strip(); skip = any(b in tx for b in BOILER) or len(tx) < 40
+            pages.append({"n": i + 1, "text": tx, "used": not skip}); im.save(thumbs_dir / f"p{i+1}.jpg", quality=75)
         d.close()
-    return {"total": n, "removed": [1], "pages": pages}
+    if not any(p["used"] for p in pages): raise ValueError("Không đọc được chữ nào trong PDF. File có thể là bản scan; hãy xuất lại PDF có chữ.")
+    return {"total": n, "removed": removed, "pages": pages}
 
 def used_text(book, limit=26000):
     return "\n\n".join(f"[trang {p['n']}]\n{p['text']}" for p in book["pages"] if p["used"])[:limit]

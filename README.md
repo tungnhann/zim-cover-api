@@ -1,6 +1,6 @@
 # ZIM Cover Studio (bản API)
 
-Dán link một cuốn sách trên zim.vn/sach, hệ thống đọc bản đọc thử, tìm ý tưởng, vẽ hình, ghép chữ và logo, tự kiểm tra rồi xuất PNG 1240×1754.
+Đưa file PDF bản đọc thử của sách vào, hệ thống đọc nội dung, tìm ý tưởng, vẽ hình, ghép chữ và logo, tự kiểm tra rồi xuất PNG 1240×1754.
 
 ## Chạy trên máy khác
 
@@ -26,9 +26,9 @@ Chưa có key: đặt `PROVIDER=demo` để thử toàn bộ giao diện với h
 
 ```mermaid
 flowchart LR
-  U[Bộ phận làm sách, trình duyệt] -->|link hoặc PDF| W
+  U[Bộ phận làm sách, trình duyệt] -->|file PDF| W
   subgraph VPS[Máy chủ, Docker]
-    W[FastAPI + giao diện] --> R[Đọc PDF, bỏ trang 1]
+    W[FastAPI + giao diện] --> R[Đọc PDF, tự loại trang bìa]
     R --> Q[Hàng đợi, 2 luồng]
     B[(brand/ logo, font, màu)] --> C
     F[(references/ bìa ZIM, loại cuốn đang làm)] --> Q
@@ -37,7 +37,6 @@ flowchart LR
     T --> D[(data/ bìa, phiên bản, log)]
     D --> W
   end
-  R -.->|tải trang và PDF| Z[zim.vn]
   Q -.->|chữ trong sách| DS[DeepSeek API]
   DS -.->|ý tưởng JSON| Q
   Q -.->|prompt + 1 bìa mẫu| OA[OpenAI Images API]
@@ -49,7 +48,7 @@ flowchart LR
 - **AI chỉ vẽ hình.** Chữ, logo, màu nền do code dựng từ `brand/brand.json`, nên chữ không thể bị AI viết sai.
 - **Sửa một chỗ, chỗ khác giữ nguyên.** Sửa chữ, màu, bố cục không gọi AI. Sửa vật trong hình chỉ lấy điểm ảnh mới bên trong khung đã khoanh; số điểm ảnh thay đổi ngoài vùng sửa được đo và hiện trên giao diện.
 - **Nhận diện ở một nơi.** Trang Nhận diện ghi vào `brand/`. Mỗi phiên bản bìa lưu kèm nhận diện lúc tạo.
-- **Không dùng bìa cũ của cuốn đang làm.** Trang 1 của PDF bị bỏ trước khi ghi đĩa, bìa cùng bộ và cùng kỳ bị loại khỏi thư viện tham chiếu.
+- **Không dùng bìa cũ của cuốn đang làm.** Trang bìa trong PDF được nhận ra và bỏ trước khi ghi đĩa (PDF không có bìa thì giữ đủ trang), bìa cùng bộ và cùng kỳ bị loại khỏi thư viện tham chiếu.
 
 ## Thư mục
 
