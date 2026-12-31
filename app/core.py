@@ -90,6 +90,58 @@ def clamp_layout(b, lay):
     return {"text": {"x": c(t["x"], L["text_x"]), "y": c(t["y"], L["text_y"]), "scale": c(t["scale"], L["text_scale"])},
             "art": {"x": c(a["x"], [-w * .5, 800 - w * .3]), "y": c(a["y"], [0, 1131 - w * .3]), "w": w}}
 
+# ---------- ghép mảng ----------
+def split_sheet(art, min_share=.006):
+    """Tách tờ mảng thành từng file, mảng lớn nhất đứng đầu."""
+    import cv2
+    a = np.asarray(art); n, lab, st, _ = cv2.connectedComponentsWithStats((a[..., 3] > 40).astype(np.uint8)); out = []
+    for i in sorted(range(1, n), key=lambda i: -st[i, 4]):
+        x, y, w, h, ar = st[i]
+        if ar < min_share * a.shape[0] * a.shape[1]: continue
+        q = a.copy(); q[lab != i] = 0; out.append(Image.fromarray(q, "RGBA").crop((x, y, x + w, y + h)))
+    return out
+
+def _masks(parts, imgs, W=400):
+    """Mặt nạ thu nhỏ của từng mảng trên khung 800 đơn vị, dùng để tính va chạm."""
+    k = W / U; H = round(1131 * k); out = []
+    for p in parts:
+        im = imgs[p["file"]].getchannel("A"); w = max(2, round(p["w"] * k)); m = Image.new("L", (W, H)); im = im.resize((w, max(2, round(w * im.height / im.width))))
+        m.paste(im, (round(p["x"] * k - im.width / 2), round(p["y"] * k - im.height / 2))); out.append(np.asarray(m) > 60)
+    return out
+
+def tidy(parts, imgs):
+    """Sửa cách xếp AI gợi ý: mảng lơ lửng được kéo lại cho chạm khối chính, rồi canh cả khối vào vùng hình của bìa."""
+    parts = [dict(p) for p in parts]; ms = _masks(parts, imgs)
+    if not parts: return parts
+    main = max(range(len(parts)), key=lambda i: ms[i].sum()); done = {main}; union = ms[main].copy()
+    dist = lambda i: (parts[i]["x"] - parts[main]["x"]) ** 2 + (parts[i]["y"] - parts[main]["y"]) ** 2
+    for i in sorted((i for i in range(len(parts)) if i != main), key=dist):
+        for _ in range(80):
+            m = _masks([parts[i]], imgs)[0]
+            if (m & union).sum() >= .05 * max(1, m.sum()): break
+            yy, xx = np.where(union); cx, cy = parts[i]["x"] / 2, parts[i]["y"] / 2; j = np.argmin((xx - cx) ** 2 + (yy - cy) ** 2); dx, dy = xx[j] - cx, yy[j] - cy; L = max(1, (dx * dx + dy * dy) ** .5)
+            parts[i]["x"] += dx / L * 10; parts[i]["y"] += dy / L * 10
+        union |= _masks([parts[i]], imgs)[0]
+    b = [min(p["x"] - p["w"] / 2 for p in parts), min(p["y"] - p["w"] / 2 * imgs[p["file"]].height / imgs[p["file"]].width for p in parts), max(p["x"] + p["w"] / 2 for p in parts), max(p["y"] + p["w"] / 2 * imgs[p["file"]].height / imgs[p["file"]].width for p in parts)]
+    s = min(690 / (b[2] - b[0]), 500 / (b[3] - b[1])); w = (b[2] - b[0]) * s; ox = 790 - w if w > 600 else 450 - w / 2; oy = 1085 - (b[3] - b[1]) * s
+    for p in parts: p.update(x=round(ox + (p["x"] - b[0]) * s, 1), y=round(oy + (p["y"] - b[1]) * s, 1), w=round(p["w"] * s, 1))
+    return parts
+
+def joined(parts, imgs):
+    """Tỉ lệ diện tích nằm trong khối liền lớn nhất."""
+    import cv2
+    u = np.any(_masks(parts, imgs), 0).astype(np.uint8); n, _, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(u, np.ones((3, 3), np.uint8))); return float(st[1:, 4].max() / st[1:, 4].sum()) if n > 1 else 0.
+
+def compose(parts, imgs, W, H):
+    """Xếp các mảng theo thứ tự dưới lên trên. Mỗi mảng đổ bóng nhẹ lên các mảng nằm dưới nó."""
+    s = W / U; cv = Image.new("RGBA", (W, H))
+    for p in parts:
+        im = imgs[p["file"]]; w = max(2, round(p["w"] * s)); im = im.resize((w, max(2, round(w * im.height / im.width))), Image.LANCZOS); pos = (round(p["x"] * s - im.width / 2), round(p["y"] * s - im.height / 2))
+        sh = Image.new("L", (W, H)); sh.paste(im.getchannel("A"), (pos[0] - round(5 * s), pos[1] + round(9 * s))); sh = np.asarray(sh.filter(ImageFilter.GaussianBlur(7 * s))) / 255 * .3
+        a = np.asarray(cv).astype(np.float32); a[..., :3] *= (1 - sh)[..., None]; cv = Image.fromarray(a.round().astype(np.uint8), "RGBA")
+        lay = Image.new("RGBA", (W, H)); lay.paste(im, pos); cv.alpha_composite(lay)
+    return cv
+
 # ---------- dựng bìa ----------
 _fonts = {}
 def font_for_cap(path, cap):

@@ -95,7 +95,9 @@ class DemoProvider:
     name = "demo"
     def status(self): return [{"name": "Chế độ chạy thử (hình mẫu, không gọi AI)", "ok": True, "hint": ""}]
     def json(self, system, user, job=None, image=None, kind="text"):
-        if image is not None: return {"ok": True, "issues": []}
+        if kind == "inspect": return {"ok": True, "issues": []}
+        if kind == "components": return {"components": [{"name": f"Mảng {i}", "desc": "block"} for i in range(1, 5)]}
+        if kind == "arrange": return {"name": "Cách xếp mẫu", "why": "", "names": {}, "parts": [{"n": 1, "x": 430, "y": 850, "w": 420}, {"n": 2, "x": 700, "y": 700, "w": 200}, {"n": 3, "x": 150, "y": 1000, "w": 180}, {"n": 4, "x": 640, "y": 960, "w": 160}]}
         q = max(re.findall(r"[^\n]{40,160}", user.split("NỘI DUNG:")[-1]) or [""], key=len)
         return {"summary": "Bản chạy thử, chưa phân tích thật.", "concepts": [{"name": f"Ý tưởng mẫu {i+1}", "idea": "Hình mẫu để thử giao diện", "evidence": q, "page": 0, "scene": "demo", "objects": ["khối A", "khối B"]} for i in range(3)]}
     def generate(self, prompt, key_rgb, refs=(), job=None):
@@ -103,6 +105,10 @@ class DemoProvider:
         def cube(cx, cy, r, h, c):
             k = r * .58; sh = lambda f: tuple(int(v * f) for v in c)
             d.polygon([(cx - r, cy), (cx, cy + k), (cx, cy + k + h), (cx - r, cy + h)], fill=sh(.8)); d.polygon([(cx + r, cy), (cx, cy + k), (cx, cy + k + h), (cx + r, cy + h)], fill=sh(.6)); d.polygon([(cx, cy - k), (cx + r, cy), (cx, cy + k), (cx - r, cy)], fill=c)
+        if "COMPONENT SHEET" in prompt:
+            for x, y, r, h, c in ((300, 300, 230, 60, (240, 238, 230)), (760, 260, 130, 90, (246, 190, 60)), (260, 760, 120, 50, (120, 190, 230)), (740, 740, 110, 130, (250, 250, 250))): cube(x, y, r, h, c)
+            return im
+        if "ONE new separate piece" in prompt: cube(512, 460, 330, 160, (230, 110, 90)); return im
         cube(512, 560, 420, 70, (240, 238, 230))
         for x, y, h in ((330, 440, 120), (560, 330, 220), (690, 500, 90), (480, 560, 60)): cube(x, y, 80, h, (246, 190, 60))
         return im

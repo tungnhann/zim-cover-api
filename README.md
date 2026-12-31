@@ -50,6 +50,13 @@ flowchart LR
 - **Nhận diện ở một nơi.** Trang Nhận diện ghi vào `brand/`. Mỗi phiên bản bìa lưu kèm nhận diện lúc tạo.
 - **Không dùng bìa cũ của cuốn đang làm.** Trang bìa trong PDF được nhận ra và bỏ trước khi ghi đĩa (PDF không có bìa thì giữ đủ trang), bìa cùng bộ và cùng kỳ bị loại khỏi thư viện tham chiếu.
 
+## Hai cách vẽ hình
+
+- **Vẽ liền một hình:** AI vẽ trọn khối. Sửa bằng cách khoanh vùng.
+- **Ghép mảng:** AI vẽ một tờ gồm 4-6 mảng cùng phong cách trong một lần gọi, code tách rời, AI gợi ý ba cách xếp, code kéo các mảng lơ lửng lại cho liền khối. Người dùng kéo thả, đổi cỡ, nhân bản, thay từng mảng ngay trên bìa. Logo, font, màu vẫn khoá theo nhận diện, và bìa có mảng đứng rời thì không được phát hành.
+
+Khung kéo thả dùng [Konva](https://konvajs.org) (MIT, kèm trong `app/static/vendor/`). Kiểm thử: `tests/e2e_parts.py`.
+
 ## Thư mục
 
 - `prompts/`: prompt nguyên văn. `data/runs.jsonl`: log mọi lần gọi AI. `data/ledger.jsonl`: chi phí từng lần. `data/rejected/`: bản nháp bị loại.

@@ -31,6 +31,7 @@ def load(p):
 def save(p, o):  # ghi file tạm rồi đổi tên: mất điện giữa chừng không làm hỏng dữ liệu
     t = p.with_name(p.name + "." + uuid.uuid4().hex[:6]); t.write_text(json.dumps(o, ensure_ascii=False, indent=1), "utf8"); t.replace(p)
 jp = lambda i: DATA / "jobs" / f"{chk(i)}.json"
+docof = lambda v: {k: v[k] for k in ("theme", "texts", "layout", "art", "parts") if k in v}
 cp = lambda i: DATA / "covers" / chk(i) / "cover.json"
 
 @app.middleware("http")
@@ -89,7 +90,7 @@ def create_job(body: dict):
     n = max(1, min(3, int(body.get("n", 2)))); ids = {t["id"] for t in br["themes"]}
     th = [body["theme"]] * n if body.get("theme") in ids else pick_themes(br, b, n)
     refs, own = refs_for(b)
-    j = {"id": new(), "book_id": b["id"], "name": b["name"], "texts": texts, "n": n, "themes": th, "status": "queued", "step": "Đang xếp hàng", "created": time.time(), "covers": [], "log": [], "excluded": [x["file"] for x in own]}
+    j = {"id": new(), "book_id": b["id"], "name": b["name"], "texts": texts, "n": n, "mode": "parts" if body.get("mode") == "parts" else "whole", "themes": th, "status": "queued", "step": "Đang xếp hàng", "created": time.time(), "covers": [], "log": [], "excluded": [x["file"] for x in own]}
     save(jp(j["id"]), j); pool.submit(run_job, j["id"]); return j
 
 def grounded(quote, text):
@@ -113,11 +114,19 @@ def run_job(id):
                 j.update(summary=r.get("summary", ""), concepts=sorted(cs, key=lambda c: not c["grounded"]))
             for i in range(len(j["covers"]), j["n"]):
                 c = j["concepts"][i % len(j["concepts"])]; t = core.theme(br, j["themes"][i])
-                step(f"Vẽ phương án {i+1}/{j['n']}: {c['name']}", stage=2); art = make_art(br, b, c, t, id, step)
+                step(f"Vẽ phương án {i+1}/{j['n']}: {c['name']}", stage=2); parts_mode = j.get("mode") == "parts"; art = None
+                if parts_mode: pieces, sugg = make_parts(br, c, t, id, step)
+                else: art = make_art(br, b, c, t, id, step)
                 step(f"Ghép chữ, logo và kiểm tra phương án {i+1}", stage=3)
-                cid = new(); d = DATA / "covers" / cid; d.mkdir(); art.save(d / "art1.png")
+                cid = new(); d = DATA / "covers" / cid; d.mkdir()
+                if art: art.save(d / "art1.png")
                 cov = {"id": cid, "job": id, "name": b["name"], "issue": b["issue"], "concept": c, "versions": []}
-                add_version(cov, {"theme": t["id"], "texts": j["texts"], "layout": {"text": {**br["layout"]["text_origin"], "scale": 1}, "art": core.default_art_layout(art)}, "art": "art1.png"}, "Bản đầu tiên", br, inspect=True)
+                doc = {"theme": t["id"], "texts": j["texts"], "layout": {"text": {**br["layout"]["text_origin"], "scale": 1}, "art": core.default_art_layout(art) if art else {"x": 0, "y": 0, "w": 800}}, "art": "art1.png" if art else None}
+                if parts_mode:
+                    cov["library"] = []
+                    for n, (im, nm) in enumerate(pieces, 1): im.save(d / f"part{n}.png"); cov["library"].append({"file": f"part{n}.png", "name": nm, "ratio": im.height / im.width})
+                    cov["suggestions"] = sugg; doc["parts"] = sugg[0]["parts"]
+                add_version(cov, doc, "Bản đầu tiên", br, inspect=True)
                 j["covers"].append(cid)
             step("Xong", stage=4); j["status"] = "done"
         except Exception as e:
@@ -143,12 +152,64 @@ def make_art(br, b, c, t, job, step):
     if art is not None: return art  # vẫn trả về để người dùng thấy; QC sẽ chặn phát hành
     raise ValueError(err)
 
+def make_parts(br, c, t, job, step):
+    """Một lần gọi vẽ cả tờ mảng (đồng bộ phong cách, rẻ bằng một hình), rồi code tách rời và AI gợi ý cách xếp."""
+    key = core.key_for(t); kn = "pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF"
+    comps = ai.json(prompt("components"), f"Ý TƯỞNG: {c['idea']}\nCẢNH: {c['scene']}", job=job, kind="components")["components"][:6]
+    if len(comps) < 3: raise ValueError("AI tách được quá ít mảng. Bấm Thử lại.")
+    p = fill(prompt("sheet"), style=br["style_prompt"].split("Exactly ONE")[0], count=len(comps), list="\n".join(f"{i}: {x['desc']}" for i, x in enumerate(comps, 1)), c_from=t["from"], c_to=t["to"], key=kn); err = None
+    for _ in range(2):
+        raw = ai.generate(p, key, (), job); (DATA / "raw").mkdir(exist_ok=True); raw.convert("RGB").save(DATA / "raw" / f"{job}_{int(time.time())}.png")
+        try:
+            ims = core.split_sheet(core.cutout(raw, key))
+            if len(ims) >= 3: break
+            err = f"chỉ tách được {len(ims)} mảng"
+        except ValueError as e: err = str(e)
+        raw.convert("RGB").save(DATA / "rejected" / f"{job}_{int(time.time())}.png"); step(f"Loại bản nháp: {err}")
+    else: raise ValueError(err)
+    step("Tìm cách xếp các mảng"); lib = [{"file": f"part{n}.png"} for n in range(1, len(ims) + 1)]
+    sugg, names = suggest(c, lib, {l["file"]: im for l, im in zip(lib, ims)}, job)
+    return [(im, names.get(str(n)) or f"Mảng {n}") for n, im in enumerate(ims, 1)], sugg
+
+SHAPES = ["khối đi theo đường chéo từ trái-trên xuống phải-dưới", "khối gọn: vật mang ở giữa, các mảng khác tựa sát quanh chân nó", "vật mang ở bên phải, các mảng khác nối tiếp nhau ra trước, xuống trái"]
+def suggest(c, lib, imgs, job):
+    from PIL import ImageDraw
+    f = core.font_for_cap(core.BRAND / core.brand()["fonts"]["bold"], 32); rows = (len(lib) + 2) // 3; sh = Image.new("RGB", (1300, 440 * rows + 20), (150, 150, 150)); d = ImageDraw.Draw(sh)
+    for i, l in enumerate(lib): q = imgs[l["file"]].copy(); q.thumbnail((370, 360)); x, y = 30 + i % 3 * 430, 60 + i // 3 * 440; sh.paste(q, (x, y), q); d.text((x, y - 48), str(i + 1), font=f, fill="red")
+    info = "; ".join(f"số {i+1}: cao/rộng = {imgs[l['file']].height / imgs[l['file']].width:.2f}" for i, l in enumerate(lib)); names = {}; out = []
+    def one(s):
+        try: return ai.json(prompt("arrange"), f"Ý TƯỞNG: {c['idea']}\nCẢNH: {c['scene']}\nBỐ CỤC CẦN LÀM: {s}\nMẢNG: {info}", job=job, image=sh, kind="arrange")
+        except pv.BudgetError: raise
+        except Exception as e: traceback.print_exc(); return None
+    with ThreadPoolExecutor(3) as ex: res = list(ex.map(one, SHAPES))
+    for r in res:
+        try:
+            ps = [{"id": new(), "file": lib[int(p["n"]) - 1]["file"], "x": float(p["x"]), "y": float(p["y"]), "w": max(60., min(620., float(p["w"])))} for p in r["parts"][:9] if 1 <= int(p["n"]) <= len(lib)]
+            if len(ps) < 2: continue
+            names.update({str(k): str(v)[:40] for k, v in (r.get("names") or {}).items()}); ps = core.tidy(ps, imgs); out.append({"name": str(r.get("name", ""))[:60], "why": str(r.get("why", ""))[:200], "parts": ps, "joined": core.joined(ps, imgs), "kinds": len({p["file"] for p in ps})})
+        except (KeyError, TypeError, ValueError): continue
+    if not out:  # AI không gợi ý được: xếp mặc định quanh mảng lớn nhất để người dùng kéo tiếp
+        ps = [{"id": new(), "file": l["file"], "x": 430 + (i and (-1) ** i * 170), "y": 800 + i * 45, "w": 340 if i == 0 else 190} for i, l in enumerate(lib)]; ps = core.tidy(ps, imgs); out = [{"name": "Xếp mặc định", "why": "", "parts": ps, "joined": core.joined(ps, imgs), "kinds": len(lib)}]
+    return sorted(out, key=lambda o: (-(o["joined"] > .97), -o["kinds"])), names
+
+def part_images(d, parts): return {f: Image.open(d / f).convert("RGBA") for f in {p["file"] for p in parts}}
+def clean_parts(c, raw):
+    lib = {l["file"] for l in c["library"]}; f = lambda v, a, b: round(max(a, min(b, float(v))), 1)
+    ps = [{"id": str(p.get("id") or new())[:16], "file": p["file"], "x": f(p["x"], 0, 800), "y": f(p["y"], 150, 1131), "w": f(p["w"], 30, 760)} for p in raw[:16] if p.get("file") in lib]
+    if not ps: raise ValueError("Cần ít nhất một mảng trên bìa")
+    return ps
+
 def add_version(cov, doc, note, br, inspect=False, allowed=None):
     d = DATA / "covers" / cov["id"]; v = len(cov["versions"]) + 1; doc = {**doc, "layout": core.clamp_layout(br, doc["layout"])}
-    art = Image.open(d / doc["art"]).convert("RGBA"); im, bx = core.render(doc, art, br); im.save(d / f"v{v}.png", dpi=(150, 150))
-    q = core.qc(im, bx, doc, cov["issue"] or None, br); prev = cov["versions"][-1] if cov["versions"] else None
+    imgs = part_images(d, doc["parts"]) if doc.get("parts") else None
+    art = core.compose(doc["parts"], imgs, br["canvas"]["w"], br["canvas"]["h"]) if imgs else Image.open(d / doc["art"]).convert("RGBA"); im, bx = core.render(doc, art, br); im.save(d / f"v{v}.png", dpi=(150, 150))
+    q = core.qc(im, bx, doc, cov["issue"] or None, br); look = art
+    if imgs:
+        k = core.joined(doc["parts"], imgs); ok = k > .97; q["checks"].append({"id": "joined", "name": "Hình liền một khối", "ok": ok, "detail": "Các mảng nối liền nhau" if ok else f"Có mảng đứng rời, chiếm {1 - k:.0%} diện tích hình", "gate": True}); q["pass"] = q["pass"] and ok
+        x0, y0, x1, y1 = art.getbbox(); m = max(x1 - x0, y1 - y0) + 40; look = Image.new("RGBA", (m, m)); look.paste(art, ((m - x1 - x0) // 2, (m - y1 - y0) // 2))
+    prev = cov["versions"][-1] if cov["versions"] else None
     if inspect:
-        try: r = ai.json(prompt("inspect"), "Kiểm tra hình này.", job=cov["job"], image=core.on_key(art, (225, 225, 225)).resize((768, 768)), kind="inspect"); cov["inspect"] = {"id": "ai", "name": "AI soi lỗi hình (tham khảo)", "ok": bool(r.get("ok")), "detail": "; ".join(r.get("issues", [])) or "Không thấy lỗi", "gate": False}
+        try: r = ai.json(prompt("inspect"), "Kiểm tra hình này.", job=cov["job"], image=core.on_key(look, (225, 225, 225)).resize((768, 768)), kind="inspect"); cov["inspect"] = {"id": "ai", "name": "AI soi lỗi hình (tham khảo)", "ok": bool(r.get("ok")), "detail": "; ".join(r.get("issues", [])) or "Không thấy lỗi", "gate": False}
         except Exception as e: cov["inspect"] = {"id": "ai", "name": "AI soi lỗi hình (tham khảo)", "ok": False, "detail": f"Chưa soi được: {str(e)[:120]}", "gate": False}
     if cov.get("inspect"): q["checks"].append(cov["inspect"])
     alpha = bx.pop("_alpha", None); ver = {**doc, "v": v, "note": note, "time": time.strftime("%H:%M %d/%m"), "qc": q, "boxes": bx, "brand": br}
@@ -194,7 +255,7 @@ def png(id: str, v: int, dl: int = 0):
 def edit(id: str, body: dict):
     """Sửa chữ / màu / bố cục: chỉ dựng lại, không gọi AI."""
     with lock(id):
-        c = load(cp(id)); cur = c["versions"][-1]; doc = {k: cur[k] for k in ("theme", "texts", "layout", "art")}; br = cur["brand"]; notes = []; allowed = []; s = br["canvas"]["w"] / 800
+        c = load(cp(id)); cur = c["versions"][-1]; doc = docof(cur); br = cur["brand"]; notes = []; allowed = []; s = br["canvas"]["w"] / 800
         if "texts" in body:
             tx = {k: str(body["texts"].get(k, doc["texts"][k]))[:60].strip() for k in core.LINES}; ch = [k for k in core.LINES if tx[k] != doc["texts"][k]]
             doc["texts"] = tx; notes += [f"chữ “{tx[k]}”" for k in ch]
@@ -204,23 +265,73 @@ def edit(id: str, body: dict):
                     if bx: allowed.append([bx[0] - 8, bx[1] - 8, bx[2] + 8, bx[3] + 8])
         if body.get("theme") and body["theme"] != doc["theme"]: doc["theme"] = body["theme"]; notes.append("màu nền " + core.theme(br, body["theme"])["name"]); allowed = "theme" if len(notes) == 1 else None
         if "layout" in body and core.clamp_layout(br, body["layout"]) != doc["layout"]: doc["layout"] = body["layout"]; notes.append("bố cục"); allowed = None
+        if "parts" in body and doc.get("parts"):
+            ps = clean_parts(c, body["parts"])
+            if ps != doc["parts"]: doc["parts"] = ps; notes.append("cách xếp mảng"); allowed = None
         if not notes: return c
         return add_version(c, doc, "Đổi " + ", ".join(notes), br, allowed=allowed)
 
 @app.post("/api/covers/{id}/rebrand")
 def rebrand(id: str):
     with lock(id):
-        c = load(cp(id)); cur = c["versions"][-1]; br = core.brand(); return add_version(c, {k: cur[k] for k in ("theme", "texts", "layout", "art")}, "Áp dụng nhận diện hiện hành", br)
+        c = load(cp(id)); cur = c["versions"][-1]; br = core.brand(); return add_version(c, docof(cur), "Áp dụng nhận diện hiện hành", br)
 @app.post("/api/covers/{id}/revert/{v}")
 def revert(id: str, v: int):
     with lock(id):
         c = load(cp(id))
         if not 1 <= v <= len(c["versions"]): raise ValueError("Không có bản này")
-        o = c["versions"][v - 1]; return add_version(c, {k: o[k] for k in ("theme", "texts", "layout", "art")}, f"Quay lại bản {v}", o["brand"])
+        o = c["versions"][v - 1]; return add_version(c, docof(o), f"Quay lại bản {v}", o["brand"])
+
+@app.get("/api/covers/{id}/bg{v}.jpg")
+def bg(id: str, v: int):
+    """Nền + chữ, không có hình: lớp dưới cho khung kéo thả."""
+    c = load(cp(id))
+    if not 1 <= v <= len(c["versions"]): raise HTTPException(404)
+    o = c["versions"][v - 1]; im, _ = core.render(docof(o), None, o["brand"]); b = io.BytesIO(); im.save(b, "JPEG", quality=92); return Response(b.getvalue(), media_type="image/jpeg")
+@app.get("/api/covers/{id}/part{n}.png")
+def part_png(id: str, n: int):
+    p = cp(id).parent / f"part{n}.png"
+    if not p.exists(): raise HTTPException(404)
+    return FileResponse(p)
+
+@app.post("/api/covers/{id}/suggest")
+def suggest_again(id: str):
+    c = load(cp(id))
+    if not c.get("library"): raise ValueError("Bìa này không dùng chế độ ghép mảng")
+    s, _ = suggest(c["concept"], c["library"], part_images(cp(id).parent, c["library"]), c["job"])
+    with lock(id): c = load(cp(id)); c["suggestions"] = s; save(cp(id), c)
+    return c
+
+@app.post("/api/covers/{id}/part")
+def new_part(id: str, body: dict):
+    c = load(cp(id)); rq = str(body.get("request", "")).strip()[:300]
+    if not rq: raise ValueError("Hãy mô tả mảng cần vẽ")
+    if not c.get("library"): raise ValueError("Bìa này không dùng chế độ ghép mảng")
+    if c.get("busy"): raise ValueError("Bìa này đang được sửa, đợi một chút")
+    if len(c["library"]) >= 20: raise ValueError("Kho mảng đã đầy (20 mảng)")
+    c.update(busy=time.time(), error=None); save(cp(id), c); pool.submit(run_part, id, rq, body.get("replace")); return c
+
+def run_part(id, rq, rep):
+    """AI vẽ riêng một mảng mới. Thay thế thì giữ nguyên chân và bề ngang của mảng cũ; các mảng khác không bị vẽ lại."""
+    with lock(id):
+        c = load(cp(id))
+        try:
+            cur = c["versions"][-1]; br = cur["brand"]; d = cp(id).parent; imgs = part_images(d, cur["parts"]); t = core.theme(br, cur["theme"]); key = core.key_for(t)
+            art = core.compose(cur["parts"], imgs, 800, 1131); ref = core.on_key(art, (150, 150, 150)).crop(art.getbbox()); ref.thumbnail((640, 640)); sq = Image.new("RGB", (640, 640), (150, 150, 150)); sq.paste(ref, ((640 - ref.width) // 2, (640 - ref.height) // 2))
+            raw = ai.generate(fill(prompt("part"), request=rq, key="pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF"), key, [sq], c["job"])
+            im = core.split_sheet(core.cutout(raw, key))[0]; n = len(c["library"]) + 1; im.save(d / f"part{n}.png"); ratio = im.height / im.width; c["library"].append({"file": f"part{n}.png", "name": rq[:40], "ratio": ratio})
+            ps = [dict(p) for p in cur["parts"]]; old = next((p for p in ps if p["id"] == rep), None); al = None; s = br["canvas"]["w"] / 800; H = br["canvas"]["h"]
+            if old:
+                r0 = imgs[old["file"]].height / imgs[old["file"]].width; foot = old["y"] + old["w"] * r0 / 2; was = dict(old); old.update(file=f"part{n}.png", y=round(foot - old["w"] * ratio / 2, 1))
+                h = old["w"] * max(r0, ratio); al = [[(was["x"] - was["w"] / 2) * s - 75 * s, (foot - h) * s - 40 * s, (was["x"] + was["w"] / 2) * s + 75 * s, foot * s + 100 * s]]
+            else: ps.append({"id": new(), "file": f"part{n}.png", "x": 430, "y": 820, "w": 200})
+            c["busy"] = None; add_version(c, {**docof(cur), "parts": ps}, ("Thay mảng: " if old else "Thêm mảng: ") + rq, br, inspect=True, allowed=al)
+        except Exception as e: traceback.print_exc(); c = {**load(cp(id)), "busy": None, "error": str(e)[:400]}; save(cp(id), c)
 
 @app.post("/api/covers/{id}/object")
 def edit_object(id: str, body: dict):
     c = load(cp(id)); rq = str(body.get("request", "")).strip()[:300]; bx = [max(0., min(1., float(v))) for v in body["box"]]
+    if c.get("library"): raise ValueError("Bìa ghép mảng: hãy chọn mảng rồi bấm Thay mảng")
     if not rq: raise ValueError("Hãy mô tả bạn muốn đổi mảng này thành gì")
     if c.get("busy"): raise ValueError("Bìa này đang được sửa, đợi một chút")
     c.update(busy=time.time(), error=None); save(cp(id), c); pool.submit(run_object, id, bx, rq); return c
@@ -283,6 +394,8 @@ def brand_file(kind: str = Form(...), file: UploadFile = File(...)):
 def status():
     f = core.ROOT / "reports/qc_eval.json"
     return {"provider": ai.name, "services": ai.status(), "spent": round(pv.Ledger.spent(), 4), "limit": pv.Ledger.limit(), "qc_eval": json.loads(f.read_text()) if f.exists() else None}
+@app.get("/vendor/konva.js")
+def konva(): return FileResponse(core.ROOT / "app/static/vendor/konva.min.js", media_type="text/javascript")
 @app.get("/healthz")
 def health(): return {"ok": True}
 @app.get("/")
