@@ -62,6 +62,7 @@ Khung kéo thả dùng [Konva](https://konvajs.org) (MIT, kèm trong `app/static
 ## Thư mục
 
 - `prompts/`: prompt nguyên văn. `data/runs.jsonl`: log mọi lần gọi AI. `data/ledger.jsonl`: chi phí từng lần. `data/rejected/`: bản nháp bị loại.
+- `logs/`: log các lần chạy thật, xuất bằng `tools/export_logs.py`. `runs.jsonl` là prompt và kết quả từng lần gọi AI (nội dung sách đã lược vì là bản quyền của ZIM), `ledger.jsonl` là chi phí từng lần, `jobs.jsonl` là các bước của từng lượt tạo bìa.
 - `tools/eval_qc.py`: đo bộ kiểm tra. `tools/sync_refs.py`: cập nhật bìa tham chiếu.
 
 `brand/logo.png` đang là chữ ZIM ACADEMY dựng từ font, chưa phải file logo gốc. Thay ở trang Nhận diện.
