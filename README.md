@@ -1,0 +1,59 @@
+# ZIM Cover Studio (bản API)
+
+Dán link một cuốn sách trên zim.vn/sach, hệ thống đọc bản đọc thử, tìm ý tưởng, vẽ hình, ghép chữ và logo, tự kiểm tra rồi xuất PNG 1240×1754.
+
+## Chạy trên máy khác
+
+Cần Docker.
+
+```bash
+cp .env.example .env    # điền 2 key bên dưới
+docker compose up -d --build
+```
+
+Mở http://localhost:8000. Không dùng Docker: `uv venv -p 3.12 .venv && uv pip install -p .venv -r requirements.txt && .venv/bin/uvicorn app.main:app`.
+
+| Biến trong `.env` | Dùng để | Lấy ở đâu |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | Đọc sách, tìm ý tưởng, soi lỗi hình | platform.deepseek.com/api_keys |
+| `OPENAI_API_KEY` | Vẽ và sửa hình (`gpt-image-2`) | platform.openai.com/api-keys |
+| `BUDGET_USD` | Trần chi tiêu tổng, mặc định 1 USD | tự đặt |
+| `APP_PASSWORD` | Mật khẩu vào trang, bắt buộc khi mở ra internet | tự đặt (tên đăng nhập gõ gì cũng được) |
+
+Chưa có key: đặt `PROVIDER=demo` để thử toàn bộ giao diện với hình mẫu, không tốn tiền. Hình mẫu không phải kết quả AI.
+
+## Sơ đồ
+
+```mermaid
+flowchart LR
+  U[Bộ phận làm sách, trình duyệt] -->|link hoặc PDF| W
+  subgraph VPS[Máy chủ, Docker]
+    W[FastAPI + giao diện] --> R[Đọc PDF, bỏ trang 1]
+    R --> Q[Hàng đợi, 2 luồng]
+    B[(brand/ logo, font, màu)] --> C
+    F[(references/ bìa ZIM, loại cuốn đang làm)] --> Q
+    Q --> K[Tách nền] --> C[Dựng bìa bằng code]
+    C --> T[Kiểm tra: OCR, tương phản, chồng lấn]
+    T --> D[(data/ bìa, phiên bản, log)]
+    D --> W
+  end
+  R -.->|tải trang và PDF| Z[zim.vn]
+  Q -.->|chữ trong sách| DS[DeepSeek API]
+  DS -.->|ý tưởng JSON| Q
+  Q -.->|prompt + 1 bìa mẫu| OA[OpenAI Images API]
+  OA -.->|hình nền trơn, không chữ| K
+```
+
+## Nguyên tắc
+
+- **AI chỉ vẽ hình.** Chữ, logo, màu nền do code dựng từ `brand/brand.json`, nên chữ không thể bị AI viết sai.
+- **Sửa một chỗ, chỗ khác giữ nguyên.** Sửa chữ, màu, bố cục không gọi AI. Sửa vật trong hình chỉ lấy điểm ảnh mới bên trong khung đã khoanh; số điểm ảnh thay đổi ngoài vùng sửa được đo và hiện trên giao diện.
+- **Nhận diện ở một nơi.** Trang Nhận diện ghi vào `brand/`. Mỗi phiên bản bìa lưu kèm nhận diện lúc tạo.
+- **Không dùng bìa cũ của cuốn đang làm.** Trang 1 của PDF bị bỏ trước khi ghi đĩa, bìa cùng bộ và cùng kỳ bị loại khỏi thư viện tham chiếu.
+
+## Thư mục
+
+- `prompts/`: prompt nguyên văn. `data/runs.jsonl`: log mọi lần gọi AI. `data/ledger.jsonl`: chi phí từng lần. `data/rejected/`: bản nháp bị loại.
+- `tools/eval_qc.py`: đo bộ kiểm tra. `tools/sync_refs.py`: cập nhật bìa tham chiếu.
+
+`brand/logo.png` đang là chữ ZIM ACADEMY dựng từ font, chưa phải file logo gốc. Thay ở trang Nhận diện.

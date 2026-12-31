@@ -1,0 +1,14 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    ports: ["${PORT:-8000}:8000"]
+    volumes:            # bìa, nhật ký và nhận diện nằm ngoài container, cập nhật code không mất
+      - ./data:/srv/data
+      - ./brand:/srv/brand
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/healthz', timeout=4)"]
+      interval: 30s
+      retries: 3
+    logging: {options: {max-size: "10m", max-file: "3"}}

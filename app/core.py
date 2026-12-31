@@ -1,0 +1,196 @@
+"""Phần tất định: đọc brand.json, dựng bìa, tách nền, sửa cục bộ, kiểm tra chất lượng. Không gọi AI."""
+import os, json, pathlib, colorsys, threading, re
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BRAND = pathlib.Path(os.getenv("BRAND_DIR", ROOT / "brand"))
+U = 800  # mọi toạ độ bố cục tính theo bề ngang 800 đơn vị (bằng bìa gốc trên zim.vn)
+LINES = ["title", "sub1", "sub2", "issue"]
+
+def brand(): return json.loads((BRAND / "brand.json").read_text("utf8"))
+def theme(b, tid): return next((t for t in b["themes"] if t["id"] == tid), b["themes"][0])
+def rgb(h): return tuple(int(h[i:i+2], 16) for i in (1, 3, 5))
+def hue(h): return colorsys.rgb_to_hsv(*[v / 255 for v in rgb(h)])[0] * 360
+def hue_gap(a, b): d = abs(a - b) % 360; return min(d, 360 - d)
+
+# ---------- hình minh hoạ ----------
+def key_for(t):
+    """Màu phông để tách nền: tránh trùng tông của hình."""
+    h = hue(t["from"])
+    return (0, 255, 0) if h > 215 or h < 15 else (255, 0, 255)
+
+def cutout(im, key):
+    """Tách phông trơn. Mỗi điểm ảnh coi là hoà trộn giữa phông và vật, khử ám màu ở viền."""
+    a = np.asarray(im.convert("RGB")).astype(np.float32)
+    edge = np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3), a[:, :4].reshape(-1, 3), a[:, -4:].reshape(-1, 3)])
+    bg = np.median(edge, 0)
+    if key == (0, 255, 0): spill = lambda x: x[..., 1] - np.maximum(x[..., 0], x[..., 2])
+    else: spill = lambda x: np.minimum(x[..., 0], x[..., 2]) - x[..., 1]
+    full = float(spill(bg))
+    if full < 90: raise ValueError("Ảnh AI không có phông trơn đúng màu nên không tách nền được")
+    amount = np.clip(spill(a) / full, 0, 1)
+    alpha = 1 - np.clip((amount - .12) / .70, 0, 1)
+    m = np.clip(amount, 0, .97)[..., None]
+    col = np.clip((a - bg * m) / (1 - m), 0, 255)
+    return Image.fromarray(np.dstack([col, alpha * 255]).astype(np.uint8), "RGBA")
+
+def on_key(art, key):
+    b = Image.new("RGBA", art.size, key + (255,)); b.alpha_composite(art); return b.convert("RGB")
+
+def merge_region(old, new, box, feather=18):
+    """Chỉ lấy ảnh mới bên trong khung người dùng khoanh. Ngoài khung giữ nguyên từng điểm ảnh."""
+    W, H = old.size; x0, y0, x1, y1 = [int(v) for v in box]
+    m = np.zeros((H, W), np.float32)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d = np.minimum.reduce([xx - x0 + 1 if x0 > 0 else xx * 0 + 999, x1 - xx if x1 < W else xx * 0 + 999,
+                           yy - y0 + 1 if y0 > 0 else yy * 0 + 999, y1 - yy if y1 < H else yy * 0 + 999])
+    m[y0:y1, x0:x1] = np.clip(d / feather, 0, 1)
+    o, n = [np.asarray(i.convert("RGBA")).astype(np.float32) for i in (old, new.resize(old.size))]
+    oa, na = o[..., 3:] / 255, n[..., 3:] / 255; m = m[..., None]
+    al = oa * (1 - m) + na * m
+    col = (o[..., :3] * oa * (1 - m) + n[..., :3] * na * m) / np.maximum(al, 1e-4)
+    out = np.dstack([col, al * 255]).round().clip(0, 255).astype(np.uint8)
+    keep = m[..., 0] == 0
+    out[keep] = np.asarray(old.convert("RGBA"))[keep]
+    return Image.fromarray(out, "RGBA")
+
+def default_art_layout(art):
+    """Khối hình nằm nửa dưới, lệch phải, như bìa ZIM."""
+    x0, y0, x1, y1 = art.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox() or (0, 0, *art.size)
+    bw, bh = x1 - x0, y1 - y0
+    s = min(690 / bw, 560 / bh)
+    return {"x": round(790 - s * x1 if s * bw > 600 else 450 - s * (x0 + x1) / 2, 1), "y": round(1085 - s * y1, 1), "w": round(s * art.width, 1)}
+
+def clamp_layout(b, lay):
+    L = b["layout"]["limits"]; c = lambda v, r: max(r[0], min(r[1], float(v)))
+    t, a = lay["text"], lay["art"]
+    w = c(a["w"], [L["art_w"][0], L["art_w"][1] * 1.6])
+    return {"text": {"x": c(t["x"], L["text_x"]), "y": c(t["y"], L["text_y"]), "scale": c(t["scale"], L["text_scale"])},
+            "art": {"x": c(a["x"], [-w * .5, 800 - w * .3]), "y": c(a["y"], [0, 1131 - w * .3]), "w": w}}
+
+# ---------- dựng bìa ----------
+_fonts = {}
+def font_for_cap(path, cap):
+    k = (str(path), path.stat().st_mtime, round(cap, 1))
+    if k not in _fonts:
+        f = ImageFont.truetype(str(path), 1000); bb = f.getbbox("H", anchor="ls")
+        _fonts[k] = ImageFont.truetype(str(path), cap / (-bb[1]) * 1000)
+    return _fonts[k]
+
+_bear = {}
+def bearing(f, ch):
+    """Khoảng trống bên trái nét mực của chữ cái đầu, để mọi dòng thẳng lề trái."""
+    k = (id(f), ch)
+    if k not in _bear:
+        im = Image.new("L", (int(f.size * 2), int(f.size * 2))); ImageDraw.Draw(im).text((f.size * .5, f.size * 1.4), ch, font=f, fill=255, anchor="ls")
+        _bear[k] = (im.getbbox() or (f.size * .5,))[0] - f.size * .5
+    return _bear[k]
+
+def draw_tracked(d, x, base, s, f, track, fill):
+    for i, ch in enumerate(s):
+        d.text((x, base), ch, font=f, fill=fill, anchor="ls")
+        x += f.getlength(s[i:i+2]) - f.getlength(s[i+1:i+2]) + track * f.size if i + 1 < len(s) else f.getlength(ch)
+    return x
+
+def gradient(t, w, h):
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    k = (np.clip((xx / w * .38 + yy / h * .85) / 1.12, 0, 1) ** .9)[..., None]
+    a = np.array(rgb(t["from"]), np.float32); z = np.array(rgb(t["to"]), np.float32)
+    n = np.random.default_rng(7).uniform(-.5, .5, (h, w, 1))  # chống sọc màu khi in
+    return Image.fromarray((a * (1 - k) + z * k + n).round().clip(0, 255).astype(np.uint8), "RGB")
+
+def render(doc, art, b=None, W=None):
+    """Trả về (ảnh RGB, hộp chữ theo px). doc = {theme, texts, layout}."""
+    b = b or brand(); W = W or b["canvas"]["w"]; H = round(W * b["canvas"]["h"] / b["canvas"]["w"]); s = W / U
+    im = gradient(theme(b, doc["theme"]), W, H).convert("RGBA")
+    lay = clamp_layout(b, doc["layout"]); al = lay["art"]; boxes = {}
+    if art is not None:
+        aw = round(al["w"] * s); ah = round(aw * art.height / art.width)
+        a = art.resize((aw, ah), Image.LANCZOS); pos = (round(al["x"] * s), round(al["y"] * s))
+        sh = Image.new("L", (W, H)); sh.paste(a.getchannel("A"), (pos[0] - round(10 * s), pos[1] + round(26 * s)))
+        sh = sh.filter(ImageFilter.GaussianBlur(20 * s)).point(lambda v: int(v * .34))
+        im.paste((0, 0, 0, 255), (0, 0), sh)
+        full = Image.new("RGBA", (W, H)); full.paste(a, pos); im.alpha_composite(full)
+        boxes["_art"] = [pos[0], pos[1], pos[0] + aw, pos[1] + ah]
+        boxes["_alpha"] = full.getchannel("A")
+    L = b["layout"]; d = ImageDraw.Draw(im); col = b["text_color"]
+    lg = Image.open(BRAND / b["logo"]).convert("RGBA"); lh = round(L["logo"]["h"] * s)
+    lg = lg.resize((round(lg.width * lh / lg.height), lh), Image.LANCZOS); p = (round(L["logo"]["x"] * s), round(L["logo"]["y"] * s))
+    im.alpha_composite(lg, p); boxes["logo"] = [*p, p[0] + lg.width, p[1] + lh]
+    t = lay["text"]
+    rows = [k for k in LINES if doc["texts"].get(k, "").strip()]
+    for k in rows:
+        o = L[k]; txt = doc["texts"][k].strip(); cap = o["cap"] * t["scale"] * s
+        fp = BRAND / b["fonts"][o["font"]]; f = font_for_cap(fp, cap)
+        x = t["x"] * s; room = W - L["limits"]["margin_right"] * s - x
+        width = f.getlength(txt) + o["track"] * f.size * len(txt)
+        if width > room: cap *= room / width; f = font_for_cap(fp, cap)  # chữ dài tự thu nhỏ, không tràn
+        base = (t["y"] + o["dy"] * t["scale"]) * s + cap
+        end = draw_tracked(d, x - bearing(f, txt[0]), base, txt, f, o["track"], col)
+        tb = f.getbbox(txt, anchor="ls"); boxes[k] = [x, base + tb[1], end, base + tb[3]]
+    return im.convert("RGB"), boxes
+
+# ---------- kiểm tra trước khi phát hành ----------
+_ocr = None; _lock = threading.Lock()
+def ocr(im):
+    global _ocr
+    with _lock:
+        if _ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _ocr = RapidOCR(intra_op_num_threads=int(os.getenv('OCR_THREADS', '2')), inter_op_num_threads=1)
+        res, _ = _ocr(np.asarray(im)[..., ::-1])
+    return [([min(p[0] for p in q), min(p[1] for p in q), max(p[0] for p in q), max(p[1] for p in q)], t, float(c)) for q, t, c in (res or [])]
+
+norm = lambda s: re.sub(r"[\s·.]+", "", s).replace("–", "-").replace("—", "-")
+
+def lum(a):
+    a = a / 255.; a = np.where(a <= .03928, a / 12.92, ((a + .055) / 1.055) ** 2.4)
+    return a @ np.array([.2126, .7152, .0722])
+
+def qc(im, boxes, doc, expected_issue=None, b=None):
+    """Điều kiện phát hành chính: MỌI CHỮ TRÊN ẢNH CUỐI đúng, đủ, đọc được, và không có chữ lạ.
+    Kiểm tra trên điểm ảnh bằng OCR độc lập, không tin vào dữ liệu đã dùng để dựng bìa."""
+    b = b or brand(); out = []; add = lambda id, name, ok, detail, gate=True: out.append(dict(id=id, name=name, ok=bool(ok), detail=detail, gate=gate))
+    want = {k: doc["texts"][k].strip() for k in LINES if doc["texts"].get(k, "").strip()}
+    got = {k: [] for k in want}; stray = []
+    for bx, txt, c in ocr(im):
+        cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+        home = next((k for k in [*want, "logo"] if k in boxes and boxes[k][0] - 40 <= cx <= boxes[k][2] + 40 and boxes[k][1] - 14 <= cy <= boxes[k][3] + 14), None)
+        if home in want: got[home].append((bx[0], txt))
+        elif home is None and c > .6 and len(re.sub(r"\W", "", txt)) >= 2: stray.append(txt)
+    if boxes.get("_art"):  # chữ vẽ theo phối cảnh isometric nằm nghiêng 30 độ: xoay hình rồi đọc lại
+        ax = [max(0, boxes["_art"][0]), max(0, boxes["_art"][1]), min(im.width, boxes["_art"][2]), min(im.height, boxes["_art"][3])]
+        low = max([boxes[k][3] for k in want] or [0]); ax[1] = int(max(ax[1], low + 10))
+        if ax[3] - ax[1] > 80 and ax[2] - ax[0] > 80:
+            for ang in (-30, 30): stray += [t for _, t, c in ocr(im.crop(ax).rotate(ang, expand=True, fillcolor=(128, 128, 128))) if c > .8 and len(re.sub(r"[^A-Za-z]", "", t)) >= 3]
+        stray = list(dict.fromkeys(stray))
+    bad = []
+    for k, w in want.items():
+        g = "".join(t for _, t in sorted(got[k])); x0, y0, x1, y1 = [int(v) for v in boxes[k]]
+        if norm(g) != norm(w):  # đọc lại riêng dòng này ở cỡ khác, vì OCR đôi khi lặp hoặc rụng chữ
+            c = im.crop((max(0, x0 - 40), max(0, y0 - 25), min(im.width, x1 + 60), y1 + 25)); c = c.resize((round(c.width * .6), round(c.height * .6)), Image.LANCZOS)
+            pad = Image.new("RGB", (c.width + 80, c.height + 80), c.getpixel((2, 2))); pad.paste(c, (40, 40))
+            g2 = "".join(t for _, t, _ in sorted(ocr(pad), key=lambda r: r[0][0]))
+            if norm(g2) != norm(w): bad.append(f"cần “{w}”, máy đọc được “{g or g2 or '(không thấy)'}”"); continue
+        # OCR không phân biệt được dấu cách, nên đo thêm bề ngang nét mực so với bề ngang đúng
+        z = np.asarray(im.crop((x0, y0, min(im.width, x1 + 60), y1))).astype(int); ink = np.where((np.abs(z - np.array(rgb(b["text_color"]))).max(2) < 40).any(0))[0]
+        if ink.size and abs(ink[-1] - (x1 - x0)) > max(8, .02 * (x1 - x0)): bad.append(f"“{w}” có bề ngang lệch {ink[-1] - (x1 - x0):+d} px, có thể sai khoảng cách")
+    add("text", "Chữ đúng và đủ", not bad and "title" in want, "; ".join(bad) or "Máy đọc lại đúng từng dòng")
+    add("stray", "Không có chữ lạ trong hình", not stray, ("Thấy: " + ", ".join(stray)) if stray else "Không thấy chữ nào ngoài khối tiêu đề")
+    if expected_issue: add("issue", "Đúng kỳ của sách", want.get("issue", "") == expected_issue, f"Sách kỳ {expected_issue}, bìa ghi {want.get('issue','(trống)')}")
+    arr = np.asarray(im).astype(np.float64); fg = lum(np.array(rgb(b["text_color"]), np.float64)); worst = 99; al = boxes.get("_alpha"); over = []
+    for k in want:
+        x0, y0, x1, y1 = [int(max(0, v)) for v in boxes[k]]; L = lum(arr[y0:y1, x0:x1]).ravel()
+        if not L.size: worst = 0; continue
+        dist = np.abs(L - fg); bgp = L[dist > .12]
+        v = 1. if bgp.size < L.size * .2 else np.percentile(bgp, 90 if fg > .5 else 10)
+        worst = min(worst, (max(v, fg) + .05) / (min(v, fg) + .05))
+        if al is not None and np.asarray(al)[y0:y1, x0:x1].__gt__(60).mean() > .01: over.append(want[k])
+    # WCAG AA cho chữ lớn là 3:1, nhưng chính bìa ZIM có nền sáng hơn mức đó: thấp nhất đo được là 2.54:1 (Speaking 2-2026). Lấy 2.4.
+    add("contrast", "Chữ đủ tương phản", worst >= 2.4, f"Thấp nhất {worst:.1f}:1")
+    add("overlap", "Hình không đè lên chữ", not over, "Hình chạm: " + ", ".join(over) if over else "Tách rời")
+    add("size", "Kích thước xuất bản", min(im.size) >= 1240 and abs(im.height / im.width - 1131 / 800) < .005, f"{im.width}×{im.height} px")
+    if al is not None:
+        f = np.asarray(al).__gt__(60).mean(); add("art", "Hình có kích thước hợp lý", .06 < f < .6, f"Chiếm {f:.0%} mặt bìa")
+    return {"pass": all(c["ok"] for c in out if c["gate"]), "checks": out}

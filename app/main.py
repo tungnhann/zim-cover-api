@@ -1,0 +1,286 @@
+import os, json, uuid, time, threading, pathlib, base64, secrets, re, difflib, io, traceback
+from concurrent.futures import ThreadPoolExecutor
+_env = pathlib.Path(__file__).resolve().parent.parent / ".env"
+if _env.exists():
+    for l in _env.read_text().splitlines():
+        if "=" in l and not l.strip().startswith("#"): k, v = l.split("=", 1); os.environ.setdefault(k.strip(), v.strip().strip('"\''))
+import numpy as np
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from PIL import Image
+from . import core, book as bk, providers as pv
+
+DATA = pv.DATA
+for d in ("books", "jobs", "covers", "rejected"): (DATA / d).mkdir(exist_ok=True)
+app = FastAPI(title="ZIM Cover Studio"); ai = pv.get()
+pool = ThreadPoolExecutor(int(os.getenv("WORKERS", "2")))  # số lượt gọi AI song song; phần còn lại xếp hàng
+_locks = {}; _g = threading.Lock()
+def lock(id):
+    with _g: return _locks.setdefault(id, threading.RLock())
+def prompt(n): return (core.ROOT / "prompts" / f"{n}.md").read_text("utf8")
+def fill(s, **k):
+    for a, b in k.items(): s = s.replace("{" + a + "}", str(b))
+    return s
+def chk(id):
+    if not re.fullmatch(r"[0-9a-f]{10}", id): raise HTTPException(404, "Không tìm thấy")
+    return id
+def new(): return uuid.uuid4().hex[:10]
+def load(p):
+    if not p.exists(): raise HTTPException(404, "Không tìm thấy")
+    return json.loads(p.read_text("utf8"))
+def save(p, o):  # ghi file tạm rồi đổi tên: mất điện giữa chừng không làm hỏng dữ liệu
+    t = p.with_name(p.name + "." + uuid.uuid4().hex[:6]); t.write_text(json.dumps(o, ensure_ascii=False, indent=1), "utf8"); t.replace(p)
+jp = lambda i: DATA / "jobs" / f"{chk(i)}.json"
+cp = lambda i: DATA / "covers" / chk(i) / "cover.json"
+
+@app.middleware("http")
+async def guard(req: Request, nxt):
+    pw = os.getenv("APP_PASSWORD")
+    if pw and req.url.path != "/healthz":
+        try: ok = secrets.compare_digest(base64.b64decode(req.headers.get("authorization", "")[6:]).decode().split(":", 1)[1].encode(), pw.encode())
+        except Exception: ok = False
+        if not ok: return Response("Cần mật khẩu", 401, {"WWW-Authenticate": 'Basic realm="ZIM Cover Studio"'})
+    if req.method != "GET" and req.headers.get("x-zim") != "1": return Response("Yêu cầu không hợp lệ", 403)
+    return await nxt(req)
+
+@app.exception_handler(ValueError)
+async def bad(_, e): return Response(json.dumps({"detail": str(e)}, ensure_ascii=False), 400, media_type="application/json")
+
+# ---------- sách ----------
+@app.post("/api/books")
+def add_book(url: str = Form(""), title: str = Form(""), file: UploadFile | None = File(None)):
+    if file: t, data = title or file.filename.rsplit(".", 1)[0], file.file.read(60_000_001)
+    else: t, data = bk.from_url(url)
+    if len(data) > 60_000_000: raise ValueError("File quá lớn (tối đa 60 MB)")
+    id = new(); d = DATA / "books" / id; d.mkdir(); b = bk.read_pdf(data, d); texts, series = bk.parse_title(t)
+    b.update(id=id, name=t, texts=texts, series=series, issue=texts["issue"], source=url or "file tải lên"); save(d / "book.json", b); return b
+
+def refs_for(book):
+    """Bìa tham chiếu, LOẠI bìa của chính cuốn đang làm."""
+    r = json.loads((core.ROOT / "references/index.json").read_text())
+    own = [x for x in r if x["series"] == book["series"] and x["issue"] == book["issue"]]
+    return [x for x in r if x not in own], own
+
+def pick_themes(b, book, n):
+    """Quy luật ZIM: ba cuốn cùng tháng khác hẳn tông màu; cùng một bộ thì không lặp tông của hai kỳ liền trước."""
+    refs, _ = refs_for(book); k = lambda i: (lambda m, y: int(y) * 12 + int(m))(*i.split("-"))
+    avoid = []
+    if re.fullmatch(r"\d+-\d{4}", book["issue"]):
+        now = k(book["issue"]); avoid = [r["hue"] for r in refs if k(r["issue"]) == now or (r["series"] == book["series"] and 0 < now - k(r["issue"]) <= 2)]
+    def gap(t): return min([core.hue_gap(core.hue(t["from"]), h) for h in avoid] or [180])
+    out = []
+    for _ in range(n):
+        rest = [t for t in b["themes"] if t not in out] or b["themes"]
+        out.append(max(rest, key=lambda t: min([gap(t)] + [core.hue_gap(core.hue(t["from"]), core.hue(o["from"])) for o in out])))
+    return [t["id"] for t in out]
+
+# ---------- tạo bìa ----------
+@app.post("/api/jobs")
+def create_job(body: dict):
+    b = load(DATA / "books" / chk(body["book_id"]) / "book.json"); br = core.brand()
+    texts = {k: str(body.get("texts", {}).get(k, ""))[:60].strip() for k in core.LINES}
+    if not texts["title"]: raise ValueError("Cần có dòng tiêu đề chính")
+    n = max(1, min(3, int(body.get("n", 2)))); ids = {t["id"] for t in br["themes"]}
+    th = [body["theme"]] * n if body.get("theme") in ids else pick_themes(br, b, n)
+    refs, own = refs_for(b)
+    j = {"id": new(), "book_id": b["id"], "name": b["name"], "texts": texts, "n": n, "themes": th, "status": "queued", "step": "Đang xếp hàng", "created": time.time(), "covers": [], "log": [], "excluded": [x["file"] for x in own]}
+    save(jp(j["id"]), j); pool.submit(run_job, j["id"]); return j
+
+def grounded(quote, text):
+    n = lambda s: re.sub(r"\s+", " ", s).strip().lower(); q, t = n(quote), n(text)
+    if len(q) < 15: return False
+    if q in t: return True
+    m = difflib.SequenceMatcher(None, q, t, autojunk=False).find_longest_match(); return m.size >= .7 * len(q)
+
+def run_job(id):
+    with lock(id):
+        j = load(jp(id))
+        def step(s, **k): j.update(step=s, status="running", **k); j["log"].append([time.strftime("%H:%M:%S"), s]); save(jp(id), j)
+        try:
+            b = load(DATA / "books" / j["book_id"] / "book.json"); br = core.brand(); text = bk.used_text(b)
+            if not j.get("concepts"):
+                step("Đọc sách và tìm ý tưởng", stage=1)
+                r = ai.json(prompt("concept"), f"TÊN SÁCH: {b['name']}\n\nNỘI DUNG:\n{text}", job=id, kind="concept")
+                cs = [c for c in r["concepts"] if c.get("scene") and c.get("idea")]
+                for c in cs: c["grounded"] = grounded(c.get("evidence", ""), text)
+                if not cs: raise ValueError("AI không đưa ra được ý tưởng nào. Bấm Thử lại.")
+                j.update(summary=r.get("summary", ""), concepts=sorted(cs, key=lambda c: not c["grounded"]))
+            for i in range(len(j["covers"]), j["n"]):
+                c = j["concepts"][i % len(j["concepts"])]; t = core.theme(br, j["themes"][i])
+                step(f"Vẽ phương án {i+1}/{j['n']}: {c['name']}", stage=2); art = make_art(br, b, c, t, id, step)
+                step(f"Ghép chữ, logo và kiểm tra phương án {i+1}", stage=3)
+                cid = new(); d = DATA / "covers" / cid; d.mkdir(); art.save(d / "art1.png")
+                cov = {"id": cid, "job": id, "name": b["name"], "issue": b["issue"], "concept": c, "versions": []}
+                add_version(cov, {"theme": t["id"], "texts": j["texts"], "layout": {"text": {**br["layout"]["text_origin"], "scale": 1}, "art": core.default_art_layout(art)}, "art": "art1.png"}, "Bản đầu tiên", br, inspect=True)
+                j["covers"].append(cid)
+            step("Xong", stage=4); j["status"] = "done"
+        except Exception as e:
+            traceback.print_exc(); j.update(status="error", error=str(e)[:400])
+        save(jp(id), j)
+
+def make_art(br, b, c, t, job, step):
+    key = core.key_for(t); kn = "pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF"; refs = []
+    if os.getenv("STYLE_REFS", "1") == "1":
+        rs, _ = refs_for(b); r = min(rs, key=lambda r: core.hue_gap(r["hue"], core.hue(t["from"])))
+        im = Image.open(core.ROOT / "references" / r["file"]).convert("RGB"); w, h = im.size; refs = [im.crop((0, h - w, w, h)).resize((512, 512))]
+    note = "The attached image shows an existing cover from the same series. Use it ONLY for rendering style, camera angle and level of detail. Do not copy its objects, layout or background." if refs else ""
+    p = fill(prompt("image"), style=br["style_prompt"], scene=c["scene"], color_name=t["id"], c_from=t["from"], c_to=t["to"], key=kn, ref_note=note)
+    err = None
+    for n in range(2):  # tối đa vẽ lại một lần
+        raw = ai.generate(p, key, refs, job)
+        try:
+            art = core.cutout(raw, key); words = [x for _, x, s in core.ocr(core.on_key(art, (128, 128, 128))) if s > .7 and len(re.sub(r"\W", "", x)) >= 3]
+            if not words: return art
+            err = "Hình có chữ lạ: " + ", ".join(words[:3])
+        except ValueError as e: err = str(e); art = None
+        raw.convert("RGB").save(DATA / "rejected" / f"{job}_{int(time.time())}.png"); step(f"Loại bản nháp: {err}")
+    if art is not None: return art  # vẫn trả về để người dùng thấy; QC sẽ chặn phát hành
+    raise ValueError(err)
+
+def add_version(cov, doc, note, br, inspect=False, allowed=None):
+    d = DATA / "covers" / cov["id"]; v = len(cov["versions"]) + 1; doc = {**doc, "layout": core.clamp_layout(br, doc["layout"])}
+    art = Image.open(d / doc["art"]).convert("RGBA"); im, bx = core.render(doc, art, br); im.save(d / f"v{v}.png", dpi=(150, 150))
+    q = core.qc(im, bx, doc, cov["issue"] or None, br); prev = cov["versions"][-1] if cov["versions"] else None
+    if inspect:
+        try: r = ai.json(prompt("inspect"), "Kiểm tra hình này.", job=cov["job"], image=core.on_key(art, (225, 225, 225)).resize((768, 768)), kind="inspect"); cov["inspect"] = {"id": "ai", "name": "AI soi lỗi hình (tham khảo)", "ok": bool(r.get("ok")), "detail": "; ".join(r.get("issues", [])) or "Không thấy lỗi", "gate": False}
+        except Exception as e: cov["inspect"] = {"id": "ai", "name": "AI soi lỗi hình (tham khảo)", "ok": False, "detail": f"Chưa soi được: {str(e)[:120]}", "gate": False}
+    if cov.get("inspect"): q["checks"].append(cov["inspect"])
+    alpha = bx.pop("_alpha", None); ver = {**doc, "v": v, "note": note, "time": time.strftime("%H:%M %d/%m"), "qc": q, "boxes": bx, "brand": br}
+    if prev and allowed is not None:
+        a, c = [np.asarray(x).astype(int) for x in (Image.open(d / f"v{prev['v']}.png").convert("RGB"), im)]
+        out = np.ones(a.shape[:2], bool)
+        if isinstance(allowed, str): out = np.asarray(alpha) == 255  # đổi màu nền: phần hình phải giữ nguyên
+        else:
+            for x0, y0, x1, y1 in allowed: out[max(0, int(y0)):int(y1) + 1, max(0, int(x0)):int(x1) + 1] = False
+        ch = int((np.abs(a - c).max(2) > 0)[out].sum()); ver["diff"] = {"outside_changed": ch, "outside_total": int(out.sum())}
+    cov["versions"].append(ver); save(d / "cover.json", cov); return cov
+
+@app.post("/api/jobs/{id}/retry")
+def retry(id: str):
+    j = load(jp(id))
+    if j["status"] != "error": raise ValueError("Lượt này không ở trạng thái lỗi")
+    j.update(status="queued", step="Đang xếp hàng", error=None); save(jp(id), j); pool.submit(run_job, id); return j
+@app.get("/api/jobs/{id}")
+def get_job(id: str): return load(jp(id))
+@app.get("/api/jobs")
+def jobs():
+    r = sorted((json.loads(p.read_text("utf8")) for p in (DATA / "jobs").glob("*.json")), key=lambda j: -j["created"])[:40]
+    return [{k: j.get(k) for k in ("id", "name", "status", "step", "covers", "created", "error")} for j in r]
+@app.get("/api/books/{id}")
+def get_book(id: str): return load(DATA / "books" / chk(id) / "book.json")
+@app.get("/api/books/{id}/p{n}.jpg")
+def thumb(id: str, n: int):
+    p = DATA / "books" / chk(id) / f"p{n}.jpg"
+    if not p.exists(): raise HTTPException(404)
+    return FileResponse(p)
+
+# ---------- chỉnh sửa ----------
+@app.get("/api/covers/{id}")
+def get_cover(id: str): return load(cp(id))
+@app.get("/api/covers/{id}/v{v}.png")
+def png(id: str, v: int, dl: int = 0):
+    c = load(cp(id)); p = cp(id).parent / f"v{v}.png"
+    if not p.exists(): raise HTTPException(404)
+    ok = c["versions"][v - 1]["qc"]["pass"]; nm = re.sub(r"[^\w\-]+", "_", c["name"].split(" - ")[0]) + f"_v{v}{'' if ok else '_CHUA-DAT'}.png"
+    return FileResponse(p, filename=nm if dl else None)
+
+@app.post("/api/covers/{id}/edit")
+def edit(id: str, body: dict):
+    """Sửa chữ / màu / bố cục: chỉ dựng lại, không gọi AI."""
+    with lock(id):
+        c = load(cp(id)); cur = c["versions"][-1]; doc = {k: cur[k] for k in ("theme", "texts", "layout", "art")}; br = cur["brand"]; notes = []; allowed = []; s = br["canvas"]["w"] / 800
+        if "texts" in body:
+            tx = {k: str(body["texts"].get(k, doc["texts"][k]))[:60].strip() for k in core.LINES}; ch = [k for k in core.LINES if tx[k] != doc["texts"][k]]
+            doc["texts"] = tx; notes += [f"chữ “{tx[k]}”" for k in ch]
+            _, nb = core.render(doc, None, br)
+            for k in ch:
+                for bx in (cur["boxes"].get(k), nb.get(k)):
+                    if bx: allowed.append([bx[0] - 8, bx[1] - 8, bx[2] + 8, bx[3] + 8])
+        if body.get("theme") and body["theme"] != doc["theme"]: doc["theme"] = body["theme"]; notes.append("màu nền " + core.theme(br, body["theme"])["name"]); allowed = "theme" if len(notes) == 1 else None
+        if "layout" in body and core.clamp_layout(br, body["layout"]) != doc["layout"]: doc["layout"] = body["layout"]; notes.append("bố cục"); allowed = None
+        if not notes: return c
+        return add_version(c, doc, "Đổi " + ", ".join(notes), br, allowed=allowed)
+
+@app.post("/api/covers/{id}/rebrand")
+def rebrand(id: str):
+    with lock(id):
+        c = load(cp(id)); cur = c["versions"][-1]; br = core.brand(); return add_version(c, {k: cur[k] for k in ("theme", "texts", "layout", "art")}, "Áp dụng nhận diện hiện hành", br)
+@app.post("/api/covers/{id}/revert/{v}")
+def revert(id: str, v: int):
+    with lock(id):
+        c = load(cp(id))
+        if not 1 <= v <= len(c["versions"]): raise ValueError("Không có bản này")
+        o = c["versions"][v - 1]; return add_version(c, {k: o[k] for k in ("theme", "texts", "layout", "art")}, f"Quay lại bản {v}", o["brand"])
+
+@app.post("/api/covers/{id}/object")
+def edit_object(id: str, body: dict):
+    c = load(cp(id)); rq = str(body.get("request", "")).strip()[:300]; bx = [max(0., min(1., float(v))) for v in body["box"]]
+    if not rq: raise ValueError("Hãy mô tả bạn muốn đổi vật này thành gì")
+    if c.get("busy"): raise ValueError("Bìa này đang được sửa, đợi một chút")
+    c.update(busy=time.time(), error=None); save(cp(id), c); pool.submit(run_object, id, bx, rq); return c
+
+def run_object(id, fb, rq):
+    with lock(id):
+        c = load(cp(id))
+        try:
+            cur = c["versions"][-1]; br = cur["brand"]; d = cp(id).parent; art = Image.open(d / cur["art"]).convert("RGBA"); a = cur["layout"]["art"]; k = art.width / a["w"]; H = 800 * br["canvas"]["h"] / br["canvas"]["w"]
+            box = [(fb[0] * 800 - a["x"]) * k, (fb[1] * H - a["y"]) * k, (fb[2] * 800 - a["x"]) * k, (fb[3] * H - a["y"]) * k]
+            box = [int(max(0, min(art.width if i % 2 == 0 else art.height, v))) for i, v in enumerate(box)]
+            if box[2] - box[0] < 40 or box[3] - box[1] < 40: raise ValueError("Khung quá nhỏ hoặc nằm ngoài hình. Hãy khoanh trùm lên vật cần đổi.")
+            key = core.key_for(core.theme(br, cur["theme"])); mask = Image.new("RGBA", art.size, (0, 0, 0, 255)); mask.paste((0, 0, 0, 0), tuple(box))
+            p = fill(prompt("edit"), request=rq, key="pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF")
+            raw = ai.edit(core.on_key(art, key), mask, p, c["job"]); new_art = core.merge_region(art, core.cutout(raw.resize(art.size), key), box)
+            fn = f"art{len(c['versions']) + 1}.png"; new_art.save(d / fn); s = br["canvas"]["w"] / 800; W, Hh = br["canvas"]["w"], br["canvas"]["h"]
+            pad = 75 * s; al = [[fb[0] * W - pad, fb[1] * Hh - 40 * s, fb[2] * W + pad, fb[3] * Hh + 100 * s]]  # vùng khoanh cộng bóng đổ của nó
+            c["busy"] = None; add_version(c, {**{x: cur[x] for x in ("theme", "texts", "layout")}, "art": fn}, f"Sửa vật: {rq}", br, inspect=True, allowed=al)
+        except Exception as e: traceback.print_exc(); c.update(busy=None, error=str(e)[:400]); save(cp(id), c)
+
+# ---------- nhận diện ----------
+@app.get("/api/brand")
+def get_brand(): return core.brand()
+@app.get("/brand/logo.png")
+def logo(): return FileResponse(core.BRAND / core.brand()["logo"], headers={"Cache-Control": "no-store"})
+@app.post("/api/brand")
+def set_brand(body: dict):
+    with lock("brand"):
+        b = core.brand(); hx = lambda v: v.lower() if re.fullmatch(r"#[0-9a-fA-F]{6}", str(v)) else (_ for _ in ()).throw(ValueError(f"Mã màu không hợp lệ: {v}"))
+        if "themes" in body:
+            if not body["themes"]: raise ValueError("Cần ít nhất một màu")
+            b["themes"] = [{"id": re.sub(r"[^\w\-]", "", str(t.get("id") or new())), "name": str(t["name"])[:30], "from": hx(t["from"]), "to": hx(t["to"])} for t in body["themes"]]
+        if "text_color" in body: b["text_color"] = hx(body["text_color"])
+        if "style_prompt" in body: b["style_prompt"] = str(body["style_prompt"])[:1500]
+        save(core.BRAND / "brand.json", b); return b
+@app.post("/api/brand/file")
+def brand_file(kind: str = Form(...), file: UploadFile = File(...)):
+    data = file.file.read(12_000_000)
+    with lock("brand"):
+        b = core.brand()  # tên file luôn mới: bìa cũ vẫn dựng lại được bằng logo/font cũ
+        if kind == "logo":
+            im = Image.open(io.BytesIO(data)).convert("RGBA"); bb = im.getchannel("A").getbbox()
+            if not bb or im.getchannel("A").getextrema()[0] == 255: raise ValueError("Logo cần là PNG nền trong suốt")
+            n = f"logo-{new()}.png"; im.crop(bb).save(core.BRAND / n); b["logo"] = n
+        elif kind in ("bold", "regular"):
+            from PIL import ImageFont
+            try: ImageFont.truetype(io.BytesIO(data), 40)
+            except Exception: raise ValueError("File font không đọc được (cần .ttf hoặc .otf)")
+            n = f"fonts/{new()}.ttf"; (core.BRAND / n).write_bytes(data); b["fonts"][kind] = n
+        else: raise ValueError("Loại file không hợp lệ")
+        save(core.BRAND / "brand.json", b); return b
+
+@app.get("/api/status")
+def status():
+    f = DATA / "qc_eval.json"
+    return {"provider": ai.name, "services": ai.status(), "spent": round(pv.Ledger.spent(), 4), "limit": pv.Ledger.limit(), "qc_eval": json.loads(f.read_text()) if f.exists() else None}
+@app.get("/healthz")
+def health(): return {"ok": True}
+@app.get("/")
+def index(): return FileResponse(core.ROOT / "app/static/index.html", headers={"Cache-Control": "no-store"})
+
+@app.on_event("startup")
+def resume():
+    """Máy khởi động lại giữa chừng: lượt dở được xếp hàng lại, bước đã xong không trả tiền lần nữa."""
+    for p in (DATA / "jobs").glob("*.json"):
+        if json.loads(p.read_text("utf8"))["status"] in ("queued", "running"): pool.submit(run_job, p.stem)
+    for p in (DATA / "covers").glob("*/cover.json"):
+        c = json.loads(p.read_text("utf8"))
+        if c.get("busy"): c.update(busy=None, error="Máy khởi động lại khi đang sửa. Hãy bấm sửa lại."); save(p, c)
