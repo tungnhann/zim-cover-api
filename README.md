@@ -67,3 +67,7 @@ Khung kéo thả dùng [Konva](https://konvajs.org) (MIT, kèm trong `app/static
 ## Bìa mẫu
 
 `samples/` có bìa do hệ thống tạo từ AI thật: sách 1 trước và sau khi đổi một mảnh đất, một phương án khác, và sách 2.
+
+## Nhận diện tiêu đề khi tải file
+
+AI đọc tối đa 6 trang đầu (đã bỏ trang bìa) và điền 4 dòng chữ, kèm một câu nói rõ dựa vào đâu. Kỳ phát hành chỉ được điền khi tháng-năm đó có thật trong các trang AI đã đọc; không có thì để trống cho người dùng nhập. AI lỗi thì quay về cách đếm từ khoá. Prompt: `prompts/title.md`.
