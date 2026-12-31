@@ -1,8 +1,8 @@
 <!DOCTYPE html><html lang="vi"><meta charset="utf-8"><title>Thuyết minh ZIM Cover Studio</title>
 <style>
 @page{size:A4;margin:11mm 14mm}
-body{font:10pt/1.4 "Google Sans","Noto Sans",Arial,sans-serif;color:#1b1b1f;margin:0}
-h1{font-size:14pt;margin:0 0 1mm}h2{font-size:11pt;margin:2.8mm 0 .7mm;color:#523f9a}p{margin:0 0 .8mm}a{color:#523f9a}
+body{font:9.7pt/1.36 "Google Sans","Noto Sans",Arial,sans-serif;color:#1b1b1f;margin:0}
+h1{font-size:14pt;margin:0 0 1mm}h2{font-size:11pt;margin:2.3mm 0 .6mm;color:#523f9a}p{margin:0 0 .8mm}a{color:#523f9a}
 </style>
 <h1>ZIM Cover Studio: bản thuyết minh</h1>
 <p>Chạy thử: <a href="https://zim-cover-c6ccb3.azurewebsites.net">zim-cover-c6ccb3.azurewebsites.net</a> (mật khẩu gửi kèm bài nộp). Mã nguồn, prompt và sơ đồ: <a href="https://github.com/tungnhann/zim-cover-api">github.com/tungnhann/zim-cover-api</a></p>
@@ -11,7 +11,7 @@ h1{font-size:14pt;margin:0 0 1mm}h2{font-size:11pt;margin:2.8mm 0 .7mm;color:#52
 <p>Người dùng là biên tập viên của bộ phận làm sách. Tôi giả định hiện nay họ phải mô tả ý tưởng cho designer rồi chờ và sửa qua lại. Với hệ thống này, họ tải PDF bản đọc thử lên, kiểm tra bốn dòng chữ, chọn một phương án sau khoảng 1–3 phút, chỉnh nếu cần rồi tải PNG. Designer chuyển sang giữ bộ nhận diện thay vì dựng từng bìa. Trang web hợp hơn plugin Figma hay Canva vì biên tập viên không cần biết công cụ thiết kế, không phải cài gì, và quy định nhận diện được khoá ở một nơi.</p>
 
 <h2>2. Quyết định thiết kế ảnh hưởng nhiều nhất và những phương án đã loại</h2>
-<p><b>AI chỉ vẽ hình minh hoạ; chữ, logo, nền và bố cục do code dựng</b> từ <i>brand.json</i>. Nhờ vậy chữ không bị AI viết sai, sửa chữ hay màu không phải vẽ lại hình, và đổi nhận diện không cần sửa code. Tôi đã loại ba phương án: để AI vẽ trọn bìa, vì không khoá được chữ và vị trí; sửa hình bằng vùng che (mask), vì khi thử thì phần bên cạnh bị vẽ lại và lộ đường nối; chạy bằng gói thuê bao cá nhân qua CLI, vì không phục vụ được nhiều người. Cách sửa hiện tại là xoá mảng cũ, để AI vẽ riêng mảng mới rồi đặt vào đúng chỗ. Các lần đo đều cho 0 điểm ảnh thay đổi ngoài vùng sửa.</p>
+<p><b>AI chỉ vẽ hình minh hoạ; chữ, logo, nền và bố cục do code dựng</b> từ <i>brand.json</i>. Nhờ vậy chữ không bị AI viết sai, sửa chữ hay màu không phải vẽ lại hình, và đổi nhận diện không cần sửa code. Tôi đã loại hai phương án: để AI vẽ trọn bìa, vì không khoá được chữ và vị trí; và sửa hình bằng vùng che (mask), vì khi thử thì phần bên cạnh bị vẽ lại và lộ đường nối. Tôi cũng làm thêm một bản gọi AI qua CLI để so sánh (xem câu 5). Cách sửa hiện tại là xoá mảng cũ, để AI vẽ riêng mảng mới rồi đặt vào đúng chỗ. Các lần đo đều cho 0 điểm ảnh thay đổi ngoài vùng sửa.</p>
 
 <h2>3. Quy luật dễ bỏ sót trong bộ bìa của ZIM</h2>
 <p><b>Màu không gắn với bộ sách mà dùng để tách các cuốn cùng tháng.</b> Người xem lướt dễ nghĩ mỗi bộ có một màu riêng, nhưng Speaking đổi từ đỏ (4-2026) sang cam (5-2026) rồi ngọc (6-2026). Trong khi đó, ba cuốn 9-2026 là đỏ, ngọc và xanh non. Trên 28 bìa tôi đo, hai cuốn cùng tháng luôn cách nhau ít nhất 26° trên vòng màu. Hệ thống đo màu các bìa cùng tháng và bìa hai tháng trước của cùng bộ, rồi gợi ý màu cách xa chúng nhất.</p>
@@ -22,6 +22,7 @@ h1{font-size:14pt;margin:0 0 1mm}h2{font-size:11pt;margin:2.8mm 0 .7mm;color:#52
 
 <h2>5. Triển khai trên một VPS</h2>
 <p>Một container Docker chứa giao diện, API, hàng đợi và phần dựng bìa; AI gọi qua dịch vụ ngoài nên không cần GPU. Bản chạy thử dùng khoảng 385 MB RAM. Tôi đề xuất 2 vCPU, 4 GB RAM, 40 GB ổ đĩa, đặt sau một proxy có HTTPS. <i>data/</i> (bìa, phiên bản, log) và <i>brand/</i> nằm ngoài container. Khi nhiều người cùng tạo bìa, hai việc chạy song song, phần còn lại xếp hàng và người dùng thấy tiến độ. Khi máy khởi động lại, việc dang dở tự chạy tiếp; lỗi thì có nút Thử lại; có trần chi tiêu để không vượt ngân sách. Sao lưu hằng ngày và cảnh báo khi máy hỏng chưa có, cần thêm trước khi dùng chính thức.</p>
+<p><b>Phương án CLI trên VPS.</b> Có VPS riêng thì có thể thay lời gọi API bằng Claude Code và Codex CLI, để tận dụng bộ khung agent có sẵn; phần dựng bìa và kiểm tra giữ nguyên. Tôi đã làm và chạy bản này trên máy cá nhân. Trên vài bìa thử, tôi thấy hình nhiều chi tiết hơn và ý tưởng rõ hơn bản API, nhưng chậm hơn: 78–91 giây so với 73 giây khi vẽ liền, 110–139 giây so với 64 giây khi ghép mảng (mỗi cách đo một lượt). Khi đưa lên VPS cho nhiều người, CLI cần xác thực bằng API key hoặc tài khoản của tổ chức, không dùng chung gói cá nhân. Vì vậy tôi chọn API làm mặc định, còn CLI dành cho lúc ưu tiên chất lượng hơn tốc độ.</p>
 
 <h2>6. Chi phí, cách dùng AI và phần bỏ lại</h2>
 <p>Trung bình khoảng <b>$0,07 mỗi phương án bìa</b> (4 lượt chạy thật, 6 phương án), phần lớn là tiền vẽ hình; đổi một mảng trong hình thêm khoảng $0,06. Trong sản phẩm, DeepSeek đọc sách, tìm ý tưởng, gợi ý cách xếp và soi hình, còn gpt-image-2 vẽ hình. Khi làm bài, tôi dùng Claude Code để nghiên cứu bộ bìa, viết code, kiểm thử và soạn bản nháp thuyết minh này. Phần bỏ lại: logo đang dựng từ font, chưa phải file gốc của ZIM; mới tạo bìa bằng AI thật cho hai cuốn; chưa có tài khoản riêng cho từng người; bìa tham chiếu còn phải cập nhật bằng lệnh.</p>
