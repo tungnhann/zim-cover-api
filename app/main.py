@@ -133,7 +133,7 @@ def make_art(br, b, c, t, job, step):
     p = fill(prompt("image"), style=br["style_prompt"], scene=c["scene"], color_name=t["id"], c_from=t["from"], c_to=t["to"], key=kn, ref_note=note)
     err = None
     for n in range(2):  # tối đa vẽ lại một lần
-        raw = ai.generate(p, key, refs, job)
+        raw = ai.generate(p, key, refs, job); (DATA / "raw").mkdir(exist_ok=True); raw.convert("RGB").save(DATA / "raw" / f"{job}_{int(time.time())}.png")
         try:
             art = core.cutout(raw, key); words = [x for _, x, s in core.ocr(core.on_key(art, (128, 128, 128))) if s > .7 and len(re.sub(r"\W", "", x)) >= 3]
             if not words: return art
@@ -221,7 +221,7 @@ def revert(id: str, v: int):
 @app.post("/api/covers/{id}/object")
 def edit_object(id: str, body: dict):
     c = load(cp(id)); rq = str(body.get("request", "")).strip()[:300]; bx = [max(0., min(1., float(v))) for v in body["box"]]
-    if not rq: raise ValueError("Hãy mô tả bạn muốn đổi vật này thành gì")
+    if not rq: raise ValueError("Hãy mô tả bạn muốn đổi mảng này thành gì")
     if c.get("busy"): raise ValueError("Bìa này đang được sửa, đợi một chút")
     c.update(busy=time.time(), error=None); save(cp(id), c); pool.submit(run_object, id, bx, rq); return c
 
@@ -232,13 +232,19 @@ def run_object(id, fb, rq):
             cur = c["versions"][-1]; br = cur["brand"]; d = cp(id).parent; art = Image.open(d / cur["art"]).convert("RGBA"); a = cur["layout"]["art"]; k = art.width / a["w"]; H = 800 * br["canvas"]["h"] / br["canvas"]["w"]
             box = [(fb[0] * 800 - a["x"]) * k, (fb[1] * H - a["y"]) * k, (fb[2] * 800 - a["x"]) * k, (fb[3] * H - a["y"]) * k]
             box = [int(max(0, min(art.width if i % 2 == 0 else art.height, v))) for i, v in enumerate(box)]
-            if box[2] - box[0] < 40 or box[3] - box[1] < 40: raise ValueError("Khung quá nhỏ hoặc nằm ngoài hình. Hãy khoanh trùm lên vật cần đổi.")
-            key = core.key_for(core.theme(br, cur["theme"])); mask = Image.new("RGBA", art.size, (0, 0, 0, 255)); mask.paste((0, 0, 0, 0), tuple(box))
-            p = fill(prompt("edit"), request=rq, key="pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF")
-            raw = ai.edit(core.on_key(art, key), mask, p, c["job"]); new_art = core.merge_region(art, core.cutout(raw.resize(art.size), key), box)
+            if box[2] - box[0] < 24 or box[3] - box[1] < 24: raise ValueError("Khung quá nhỏ hoặc nằm ngoài hình. Hãy khoanh trọn mảng cần đổi.")
+            g = round(.12 * max(box[2] - box[0], box[3] - box[1])); box = [max(0, box[0] - g), max(0, box[1] - g), min(art.width, box[2] + g), min(art.height, box[3] + g)]  # khoanh hơi hụt vẫn được
+            om = core.object_mask(art, box); clean = core.erase(art, om); slot = core.object_slot(om, box); t = core.theme(br, cur["theme"]); key = core.key_for(t)
+            if re.match(r"\s*(xo[áa]|bỏ|gỡ)\b", rq.lower()): new_art = clean  # chỉ xoá thì không cần gọi AI
+            else:
+                w, h = slot[2] - slot[0], slot[3] - slot[1]; m = max(w, h) * 1.5; cx, cy = (slot[0] + slot[2]) / 2, (slot[1] + slot[3]) / 2
+                ref = core.on_key(art, (200, 200, 200)).crop([round(v) for v in (cx - m, cy - m, cx + m, cy + m)]).resize((512, 512), Image.LANCZOS)
+                p = fill(prompt("edit"), request=rq, ratio="wider than tall" if w > 1.25 * h else "taller than wide" if h > 1.25 * w else "about as wide as tall", key="pure green #00FF00" if key[0] == 0 else "pure magenta #FF00FF")
+                raw = ai.generate(p, key, [ref], c["job"]); new_art = core.place(clean, core.cutout(raw, key), slot)
+            fb = [(box[0] / k + a["x"]) / 800, (box[1] / k + a["y"]) / H, (box[2] / k + a["x"]) / 800, (box[3] / k + a["y"]) / H]
             fn = f"art{len(c['versions']) + 1}.png"; new_art.save(d / fn); s = br["canvas"]["w"] / 800; W, Hh = br["canvas"]["w"], br["canvas"]["h"]
             pad = 75 * s; al = [[fb[0] * W - pad, fb[1] * Hh - 40 * s, fb[2] * W + pad, fb[3] * Hh + 100 * s]]  # vùng khoanh cộng bóng đổ của nó
-            c["busy"] = None; add_version(c, {**{x: cur[x] for x in ("theme", "texts", "layout")}, "art": fn}, f"Sửa vật: {rq}", br, inspect=True, allowed=al)
+            c["busy"] = None; add_version(c, {**{x: cur[x] for x in ("theme", "texts", "layout")}, "art": fn}, f"Đổi mảng: {rq}", br, inspect=True, allowed=al)
         except Exception as e: traceback.print_exc(); c.update(busy=None, error=str(e)[:400]); save(cp(id), c)
 
 # ---------- nhận diện ----------

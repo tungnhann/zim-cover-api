@@ -46,7 +46,7 @@ flowchart LR
 ## Nguyên tắc
 
 - **AI chỉ vẽ hình.** Chữ, logo, màu nền do code dựng từ `brand/brand.json`, nên chữ không thể bị AI viết sai.
-- **Sửa một chỗ, chỗ khác giữ nguyên.** Sửa chữ, màu, bố cục không gọi AI. Sửa vật trong hình chỉ lấy điểm ảnh mới bên trong khung đã khoanh; số điểm ảnh thay đổi ngoài vùng sửa được đo và hiện trên giao diện.
+- **Sửa một chỗ, chỗ khác giữ nguyên.** Sửa chữ, màu, bố cục không gọi AI. Đổi một mảng trong hình: code tách và xoá mảng cũ, AI chỉ vẽ riêng mảng mới, code đặt vào đúng chỗ và không ghi điểm ảnh nào ngoài khung; số điểm ảnh thay đổi ngoài vùng sửa được đo và hiện trên giao diện.
 - **Nhận diện ở một nơi.** Trang Nhận diện ghi vào `brand/`. Mỗi phiên bản bìa lưu kèm nhận diện lúc tạo.
 - **Không dùng bìa cũ của cuốn đang làm.** Trang bìa trong PDF được nhận ra và bỏ trước khi ghi đĩa (PDF không có bìa thì giữ đủ trang), bìa cùng bộ và cùng kỳ bị loại khỏi thư viện tham chiếu.
 
@@ -56,3 +56,7 @@ flowchart LR
 - `tools/eval_qc.py`: đo bộ kiểm tra. `tools/sync_refs.py`: cập nhật bìa tham chiếu.
 
 `brand/logo.png` đang là chữ ZIM ACADEMY dựng từ font, chưa phải file logo gốc. Thay ở trang Nhận diện.
+
+## Bìa mẫu
+
+`samples/` có bìa do hệ thống tạo từ AI thật: sách 1 trước và sau khi đổi một mảnh đất, một phương án khác, và sách 2.

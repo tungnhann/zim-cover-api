@@ -67,7 +67,8 @@ class ApiProvider:
             b = io.BytesIO(); image.convert("RGB").save(b, "JPEG", quality=88)
             content = [{"type": "text", "text": user}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()}}]
         try:
-            r = post("https://api.deepseek.com/chat/completions", key, "DeepSeek", json={"model": self.text_model, "response_format": {"type": "json_object"}, "max_tokens": 8000,
+            think = {} if kind == "concept" else {"thinking": {"type": "disabled"}}  # soi hình không cần suy luận dài, tránh hết token trước khi ra JSON
+            r = post("https://api.deepseek.com/chat/completions", key, "DeepSeek", json={**think, "model": self.text_model, "response_format": {"type": "json_object"}, "max_tokens": 16000,
                      "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]})
             u = r["usage"]; row = dict(job=job, kind=kind, model=self.text_model, usd=(u["prompt_tokens"] * PRICE["text_in"] + u["completion_tokens"] * PRICE["text_out"]) / 1e6, usage={k: u[k] for k in ("prompt_tokens", "completion_tokens")})
         finally: Ledger.settle(.02, **row)

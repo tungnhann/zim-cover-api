@@ -31,6 +31,9 @@ def cutout(im, key):
     if full < 90: raise ValueError("Ảnh AI không có phông trơn đúng màu nên không tách nền được")
     amount = np.clip(spill(a) / full, 0, 1)
     alpha = 1 - np.clip((amount - .12) / .70, 0, 1)
+    # Chỉ xử lý dải viền sát phông. Bên trong vật giữ nguyên màu gốc, để cỏ cây xanh lá không bị coi là phông.
+    near = np.asarray(Image.fromarray(((amount > .82) * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))) > 0
+    alpha = np.where(near, alpha, 1); amount = np.where(near, amount, 0)
     m = np.clip(amount, 0, .97)[..., None]
     col = np.clip((a - bg * m) / (1 - m), 0, 255)
     return Image.fromarray(np.dstack([col, alpha * 255]).astype(np.uint8), "RGBA")
@@ -38,28 +41,46 @@ def cutout(im, key):
 def on_key(art, key):
     b = Image.new("RGBA", art.size, key + (255,)); b.alpha_composite(art); return b.convert("RGB")
 
-def merge_region(old, new, box, feather=18):
-    """Chỉ lấy ảnh mới bên trong khung người dùng khoanh. Ngoài khung giữ nguyên từng điểm ảnh."""
-    W, H = old.size; x0, y0, x1, y1 = [int(v) for v in box]
-    m = np.zeros((H, W), np.float32)
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    d = np.minimum.reduce([xx - x0 + 1 if x0 > 0 else xx * 0 + 999, x1 - xx if x1 < W else xx * 0 + 999,
-                           yy - y0 + 1 if y0 > 0 else yy * 0 + 999, y1 - yy if y1 < H else yy * 0 + 999])
-    m[y0:y1, x0:x1] = np.clip(d / feather, 0, 1)
-    o, n = [np.asarray(i.convert("RGBA")).astype(np.float32) for i in (old, new.resize(old.size))]
-    oa, na = o[..., 3:] / 255, n[..., 3:] / 255; m = m[..., None]
-    al = oa * (1 - m) + na * m
-    col = (o[..., :3] * oa * (1 - m) + n[..., :3] * na * m) / np.maximum(al, 1e-4)
-    out = np.dstack([col, al * 255]).round().clip(0, 255).astype(np.uint8)
-    keep = m[..., 0] == 0
-    out[keep] = np.asarray(old.convert("RGBA"))[keep]
-    return Image.fromarray(out, "RGBA")
+def object_mask(art, box, thr=12):
+    """Tìm hình dáng vật trong khung người dùng khoanh: màu nằm trên viền khung là nền, mảng lớn nhất khác các màu đó là vật."""
+    import cv2
+    x0, y0, x1, y1 = box; bg = Image.new("RGBA", art.size, (128, 128, 128, 255)); bg.alpha_composite(art)
+    r = cv2.cvtColor(np.asarray(bg.convert("RGB")).astype(np.float32) / 255, cv2.COLOR_RGB2LAB)[y0:y1, x0:x1]; t = max(2, round(.06 * min(r.shape[:2]))); cv2.setRNGSeed(1)
+    ring = np.concatenate([r[:t].reshape(-1, 3), r[-t:].reshape(-1, 3), r[:, :t].reshape(-1, 3), r[:, -t:].reshape(-1, 3)])
+    cen = cv2.kmeans(ring, 8, None, (3, 30, .5), 3, cv2.KMEANS_PP_CENTERS)[2]
+    f = (np.min(np.linalg.norm((r[:, :, None] - cen[None, None]) * np.array([.6, 1, 1]), axis=3), 2) > thr).astype(np.uint8)
+    q = max(3, round(.08 * min(f.shape))) | 1; f = cv2.morphologyEx(f, cv2.MORPH_CLOSE, np.ones((q, q), np.uint8)); n, lab, st, _ = cv2.connectedComponentsWithStats(f)
+    out = np.zeros(art.size[::-1], np.uint8)
+    if n < 2 or st[1:, 4].max() < .04 * f.size: out[y0:y1, x0:x1] = 1; return out  # không tách được: coi cả khung là vật
+    f = (lab == 1 + np.argmax(st[1:, 4])).astype(np.uint8); cs = cv2.findContours(f, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    f = cv2.dilate(cv2.drawContours(np.zeros_like(f), cs, -1, 1, -1), np.ones((3, 3), np.uint8), iterations=2); out[y0:y1, x0:x1] = f; return out
+
+def object_slot(mask, box):
+    """Chỗ đặt vật mới: cỡ và chân của vật cũ, rộng hơn 20% để che vết xoá, không vượt khung."""
+    yy, xx = np.where(mask); x0, x1, y0, y1 = xx.min(), xx.max() + 1, yy.min(), yy.max() + 1; w, h = (x1 - x0) * .1, (y1 - y0) * .2
+    return [int(max(box[0], x0 - w)), int(max(box[1], y0 - h)), int(min(box[2], x1 + w)), int(min(box[3], y1 + 2))]
+
+def erase(art, mask):
+    """Xoá vật rồi lấp bằng bề mặt xung quanh. Chỉ ghi vào điểm ảnh thuộc mask."""
+    import cv2
+    a = np.asarray(art).copy(); hole = ((mask > 0) | (a[..., 3] < 200)).astype(np.uint8)
+    col = cv2.inpaint(a[..., :3].copy(), hole, 5, cv2.INPAINT_TELEA); al = cv2.inpaint(a[..., 3].copy(), mask, 5, cv2.INPAINT_TELEA)
+    a[mask > 0] = np.dstack([col, al])[mask > 0]; return Image.fromarray(a, "RGBA")
+
+def place(art, obj, box):
+    """Đặt vật mới vào khung, chân vật chạm đáy khung, có bóng tiếp xúc nhẹ. Không vẽ gì ngoài khung."""
+    x0, y0, x1, y1 = box; o = obj.crop(obj.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox()); s = min((x1 - x0 - 2) / o.width, (y1 - y0 - 2) / o.height)
+    o = o.resize((max(1, round(o.width * s)), max(1, round(o.height * s))), Image.LANCZOS); px, py = (x0 + x1 - o.width) // 2, y1 - 1 - o.height
+    sh = Image.new("L", art.size); ImageDraw.Draw(sh).ellipse([px + o.width * .04, y1 - o.height * .30, px + o.width * .96, y1 - 1], fill=80); sh = np.asarray(sh.filter(ImageFilter.GaussianBlur(2.5))).astype(float) / 255
+    a = np.asarray(art).astype(float).copy(); k = np.zeros(sh.shape); k[y0:y1, x0:x1] = 1; a[..., :3] *= (1 - sh * k)[..., None]
+    out = Image.fromarray(a.round().astype(np.uint8), "RGBA"); lay = Image.new("RGBA", art.size); lay.paste(o, (px, py)); out.alpha_composite(lay)
+    r = np.asarray(art).copy(); r[y0:y1, x0:x1] = np.asarray(out)[y0:y1, x0:x1]; return Image.fromarray(r, "RGBA")
 
 def default_art_layout(art):
     """Khối hình nằm nửa dưới, lệch phải, như bìa ZIM."""
     x0, y0, x1, y1 = art.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox() or (0, 0, *art.size)
     bw, bh = x1 - x0, y1 - y0
-    s = min(690 / bw, 560 / bh)
+    s = min(690 / bw, 515 / bh)  # chừa khoảng thở dưới dòng kỳ sách
     return {"x": round(790 - s * x1 if s * bw > 600 else 450 - s * (x0 + x1) / 2, 1), "y": round(1085 - s * y1, 1), "w": round(s * art.width, 1)}
 
 def clamp_layout(b, lay):
@@ -187,10 +208,11 @@ def qc(im, boxes, doc, expected_issue=None, b=None):
         dist = np.abs(L - fg); bgp = L[dist > .12]
         v = 1. if bgp.size < L.size * .2 else np.percentile(bgp, 90 if fg > .5 else 10)
         worst = min(worst, (max(v, fg) + .05) / (min(v, fg) + .05))
-        if al is not None and np.asarray(al)[y0:y1, x0:x1].__gt__(60).mean() > .01: over.append(want[k])
+        g = round(im.width * .02)  # khoảng cách tối thiểu giữa hình và chữ
+        if al is not None and np.asarray(al)[max(0, y0 - g):y1 + g, max(0, x0 - g):x1 + g].__gt__(60).mean() > .002: over.append(want[k])
     # WCAG AA cho chữ lớn là 3:1, nhưng chính bìa ZIM có nền sáng hơn mức đó: thấp nhất đo được là 2.54:1 (Speaking 2-2026). Lấy 2.4.
     add("contrast", "Chữ đủ tương phản", worst >= 2.4, f"Thấp nhất {worst:.1f}:1")
-    add("overlap", "Hình không đè lên chữ", not over, "Hình chạm: " + ", ".join(over) if over else "Tách rời")
+    add("overlap", "Hình không đè hoặc sát chữ", not over, "Hình quá gần: " + ", ".join(over) if over else "Tách rời")
     add("size", "Kích thước xuất bản", min(im.size) >= 1240 and abs(im.height / im.width - 1131 / 800) < .005, f"{im.width}×{im.height} px")
     if al is not None:
         f = np.asarray(al).__gt__(60).mean(); add("art", "Hình có kích thước hợp lý", .06 < f < .6, f"Chiếm {f:.0%} mặt bìa")

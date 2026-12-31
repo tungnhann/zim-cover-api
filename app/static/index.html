@@ -68,7 +68,7 @@ m.innerHTML=`<p><a href="#job/${c.job}">← Các phương án</a></p><div id="ms
 <div class="card"><h2>Chữ</h2><div class="two">${[['title','Tiêu đề chính'],['sub1','Dòng 2'],['sub2','Dòng 3'],['issue','Kỳ']].map(([k,l])=>`<div><label for="e-${k}">${l}</label><input type="text" id="e-${k}" maxlength="60"></div>`).join('')}</div><p></p><button class="b" id="st">Lưu chữ</button></div>
 <div class="card"><h2>Màu nền</h2><div class="sw" id="sw"></div></div>
 <div class="card"><h2>Bố cục</h2><p class="sm mut">Kéo khối chữ hoặc hình ngay trên bìa. Kéo chấm tròn ở góc để đổi cỡ. Logo và lề an toàn được khoá theo nhận diện ZIM.</p><button class="b" id="rs">Về bố cục chuẩn</button></div>
-<div class="card"><h2>Đổi một vật trong hình</h2><p class="sm mut">Khoanh vật cần đổi rồi mô tả. Phần ngoài khung giữ nguyên. Tính năng này gọi AI và tốn tiền.</p><div class="row"><button class="b" id="pk">1. Khoanh vật trên bìa</button><input type="text" id="rq" style="flex:1;min-width:180px" placeholder="2. Ví dụ: đổi thành đài phun nước" aria-label="Mô tả thay đổi"><button class="b" id="ob">3. Đổi vật</button></div></div>
+<div class="card"><h2>Đổi một mảng trong hình</h2><p class="sm mut">Khoanh trọn một mảng và dư ra một chút, ví dụ cả mảnh đất gồm nền, nhà và cây, rồi mô tả mảng mới. Hệ thống thay nguyên mảng đó, phần ngoài khung giữ nguyên. Mỗi lần đổi tốn khoảng $0.06; gõ “xoá” thì không tốn tiền.</p><div class="row"><button class="b" id="pk">1. Khoanh mảng trên bìa</button><input type="text" id="rq" style="flex:1;min-width:180px" placeholder="2. Ví dụ: công viên có đài phun nước" aria-label="Mô tả thay đổi"><button class="b" id="ob">3. Đổi mảng</button></div></div>
 <div class="card"><h2>Kiểm tra trước khi phát hành</h2><ul class="ck" id="ck"></ul></div>
 <div class="card"><h2>Các bản đã lưu</h2><div id="hs"></div><p></p><button class="b" id="rb">Dựng lại theo nhận diện hiện hành</button></div><div class="card"><h2>Ý tưởng</h2><p>${esc(c.concept.idea)}</p>${ev(c.concept)}</div></div></div>`;
 const U=800,H=U*br.canvas.h/br.canvas.w,W=br.canvas.w,cv=$('#cv');
@@ -94,8 +94,8 @@ $('#pk').onclick=()=>{pick=true;cv.classList.add('pick')};
 act($('#st'),()=>ed({texts:Object.fromEntries(['title','sub1','sub2','issue'].map(k=>[k,$('#e-'+k).value]))}));
 act($('#rs'),()=>ed({layout:{text:{...br.layout.text_origin,scale:1},art:c.versions[0].layout.art}}));
 act($('#rb'),async()=>{await api(`/api/covers/${id}/rebrand`,{});route()});
-const wait=async()=>{$('#msg').innerHTML='<div class="note">Đang đổi vật trong khung. Thường mất khoảng một phút.</div>';let n;do{await new Promise(r=>setTimeout(r,1800));if(my!==tick)return;n=await api('/api/covers/'+id)}while(n.busy);draw(n);status()};
-act($('#ob'),async()=>{if(!box)throw Error('Hãy bấm bước 1 và khoanh vật cần đổi trước');await api(`/api/covers/${id}/object`,{box,request:$('#rq').value});await wait()});
+const wait=async()=>{$('#msg').innerHTML='<div class="note">Đang đổi mảng trong khung. Thường mất khoảng một phút.</div>';let n;do{await new Promise(r=>setTimeout(r,1800));if(my!==tick)return;n=await api('/api/covers/'+id)}while(n.busy);draw(n);status()};
+act($('#ob'),async()=>{if(!box)throw Error('Hãy bấm bước 1 và khoanh mảng cần đổi trước');await api(`/api/covers/${id}/object`,{box,request:$('#rq').value});await wait()});
 const cm=$('#cmp');cm.onpointerdown=()=>$('#im').src=`/api/covers/${id}/v${v.v-1}.png`;cm.onpointerup=cm.onpointerleave=()=>$('#im').src=`/api/covers/${id}/v${v.v}.png`;
 draw();if(c.busy)wait()}
 

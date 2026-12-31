@@ -6,3 +6,4 @@ pillow
 numpy
 pypdfium2
 rapidocr-onnxruntime
+opencv-python
